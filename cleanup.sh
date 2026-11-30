@@ -401,9 +401,17 @@ has_unpushed_work() {
 # recorded start, an unparseable or localized timestamp, matching seconds) keeps
 # the worktree. A reused PID can therefore keep a worktree locked forever; that
 # is acceptable, unlocking a live owner's worktree is not.
+#
+# The owner counts as gone only when `ps` provably works in this run (it reports
+# our own start time) and then reports nothing for the owner's PID. A failing
+# `ps` (sandbox, permissions, missing binary) keeps the worktree, as an `lsof`
+# failure does in has_open_handles.
 release_stale_lock() {
     local project="$1" wt="$2" git_dir reason pid start now shape start_s now_s
-    git_dir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+    if ! git_dir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null); then
+        keep_item "$wt" "lock state unreadable"
+        return 1
+    fi
     [ -f "$git_dir/locked" ] || return 0
     reason=$(head -1 "$git_dir/locked")
     pid=$(sed -nE 's/.*\(pid ([0-9]+) start ([^)]*)\).*/\1/p' <<< "$reason")
@@ -412,8 +420,12 @@ release_stale_lock() {
         keep_item "$wt" "locked: ${reason:-no reason given}"
         return 1
     fi
-    now=$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null) || true
-    if [ -n "$now" ]; then
+    if [ -z "$(LC_ALL=C ps -p $$ -o lstart= 2>/dev/null)" ]; then
+        keep_item "$wt" "locked by process $pid; ps unavailable, owner status unknown"
+        return 1
+    fi
+    # Gone means ps exits non-zero with no output; anything else is alive.
+    if now=$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null) || [ -n "$now" ]; then
         # Collapse ps's padding without word-splitting (no glob expansion).
         now=$(printf '%s' "$now" | tr -s ' ' | sed 's/^ //; s/ $//')
         start=$(printf '%s' "$start" | tr -s ' ' | sed 's/^ //; s/ $//')
@@ -448,11 +460,53 @@ remove_registered_worktree() {
 # Prints the path of the linked worktree (never the main checkout) that has
 # branch $2 of repo $1 checked out, plus a second line "prunable" when git
 # already knows that worktree's directory is gone.
+# Fails when git cannot list the worktrees, so callers never read an error as
+# "not checked out anywhere".
 branch_worktree() {
-    git -C "$1" worktree list --porcelain 2>/dev/null | awk -v ref="refs/heads/$2" '
+    local list
+    list=$(git -C "$1" worktree list --porcelain 2>/dev/null) || return 1
+    awk -v ref="refs/heads/$2" '
         /^worktree / { path = substr($0, 10); n++; hit = 0; next }
         $0 == "branch " ref && n > 1 { hit = 1; print path; next }
-        /^prunable/ && hit { print "prunable" }'
+        /^prunable/ && hit { print "prunable" }' <<< "$list"
+}
+
+# Succeeds when directory $1 exists and is reached without any symlink: its
+# physical path (pwd -P) is exactly $1. Fails if it is missing or unresolvable.
+is_physical_dir() {
+    local real
+    real=$(cd "$1" 2>/dev/null && pwd -P) && [ "$real" = "$1" ]
+}
+
+# Decides whether path $2 is a worktree this tool manages for project $1 (a
+# physical path). Both the worktree pass and the closed-issue branch step use
+# it. It succeeds only when $2 sits at least one component below
+# <project>/.loom/worktrees or <project>/.claude/worktrees, that root is a real
+# directory (not a symlink, e.g. to another disk), and $2 itself resolves to
+# the same physical path. With $3 = prunable, the directory is already gone,
+# so the nearest surviving ancestor must resolve that way instead. On failure
+# it prints the reason to keep the item.
+managed_worktree_reason() {
+    local project="$1" path="$2" root found="" p
+    for root in "$project/.loom/worktrees" "$project/.claude/worktrees"; do
+        case "$path" in "$root"/?*) found=$root; break ;; esac
+    done
+    if [ -z "$found" ]; then
+        echo "outside managed roots"; return 1
+    fi
+    if ! is_physical_dir "$found"; then
+        echo "symlinked worktree root"; return 1
+    fi
+    p=$path
+    if [ "${3:-}" = prunable ]; then
+        while [ "$p" != "$found" ] && [ ! -e "$p" ] && [ ! -L "$p" ]; do p=$(dirname "$p"); done
+    fi
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+        echo "unreachable"; return 1
+    fi
+    if ! is_physical_dir "$p"; then
+        echo "reached through a symlink or unresolvable"; return 1
+    fi
 }
 
 # Safety: check if any process has open file handles in this directory.
@@ -818,9 +872,12 @@ if command -v uv >/dev/null; then
     term_line step "uv cache"
     # uv waits up to 300s for its cache lock. A lock held by another uv
     # process means the cache is in use: skip rather than block or fail.
+    # lsof exits 1 only when nobody holds the file; any other failure means
+    # we cannot tell, so skip as well.
     if ! cache=$(uv cache dir); then step_failed uv "locate cache"
-    elif [ "$CHECK_MODE" = false ] && [ -e "$cache/.lock" ] && lsof -t "$cache/.lock" >/dev/null 2>&1; then
-        record_item skipped "$cache" "uv cache in use by another uv process"
+    elif [ "$CHECK_MODE" = false ] && [ -e "$cache/.lock" ] \
+         && { lsof -t "$cache/.lock" >/dev/null 2>&1; [ $? -ne 1 ]; }; then
+        record_item skipped "$cache" "uv cache in use by another uv process (or lsof unavailable)"
     else
         UV_LOCK_TIMEOUT=30 clean_cache "$cache" "uv cache prune" uv cache prune
     fi
@@ -1215,13 +1272,16 @@ for project in "${PROJECTS[@]}"; do
     # issue-N dirs use the closed-issue check; everything else uses age-based safety.
     for worktree_root in "$project/.loom/worktrees" "$project/.claude/worktrees"; do
         [ -d "$worktree_root" ] || continue
-        if [ "$(cd "$worktree_root" && pwd -P)" != "$worktree_root" ]; then
+        if ! is_physical_dir "$worktree_root"; then
             keep_item "$worktree_root" "symlinked worktree root"
             continue
         fi
         for worktree_dir in "$worktree_root"/*; do
             [ -d "$worktree_dir" ] || continue
-            if [ -L "$worktree_dir" ]; then keep_item "$worktree_dir" "symlink"; continue; fi
+            if ! reason=$(managed_worktree_reason "$project" "$worktree_dir"); then
+                keep_item "$worktree_dir" "$reason"
+                continue
+            fi
             has_worktrees=true
 
             wt_name=$(basename "$worktree_dir")
@@ -1324,26 +1384,27 @@ for project in "${PROJECTS[@]}"; do
                 # remove` would also delete its git-ignored files (.env, local
                 # databases), which the WIP checks cannot see. Keep the branch
                 # with a reason instead; cleaning outside worktrees is not this
-                # step's job.
-                holder=$(branch_worktree "$project" "$branch")
+                # step's job. git records a holder's path as text, so a managed
+                # root moved elsewhere and symlinked back still looks managed;
+                # managed_worktree_reason checks the physical path, exactly as
+                # the worktree pass does.
+                if ! holder=$(branch_worktree "$project" "$branch"); then
+                    keep_item "$project:$branch" "cannot list worktrees"
+                    continue
+                fi
                 if [ -n "$holder" ]; then
                     holder_path=$(head -1 <<< "$holder")
-                    project_real=$(cd "$project" && pwd -P)
-                    case "$holder_path/" in
-                        "$project_real/.loom/worktrees/"*|"$project_real/.claude/worktrees/"*) ;;
-                        *)
-                            keep_item "$project:$branch" "checked out in worktree outside managed roots: $holder_path"
-                            continue ;;
-                    esac
-                    if [ "$(sed -n 2p <<< "$holder")" = prunable ]; then
+                    holder_state=$(sed -n 2p <<< "$holder")
+                    if ! reason=$(managed_worktree_reason "$project" "$holder_path" "$holder_state"); then
+                        keep_item "$project:$branch" "checked out in worktree $holder_path: $reason"
+                        continue
+                    fi
+                    if [ "$holder_state" = prunable ]; then
                         # The holder's directory is already gone. Note that
                         # `git worktree prune` clears the records of every
                         # missing, unlocked worktree in this repo, not just this
                         # one (metadata only; no files are touched).
                         [ "$CHECK_MODE" = true ] || git -C "$project" worktree prune
-                    elif [ ! -d "$holder_path" ]; then
-                        keep_item "$project:$branch" "checked out in unreachable worktree $holder_path"
-                        continue
                     elif ! worktree_is_stale_and_safe "$project_name" "$holder_path" "$holder_path" \
                          || ! release_stale_lock "$project" "$holder_path"; then
                         keep_item "$project:$branch" "checked out in worktree $holder_path"
@@ -1354,7 +1415,7 @@ for project in "${PROJECTS[@]}"; do
                             # Direct children of a managed root were already
                             # previewed by the worktree pass above.
                             case "$(dirname "$holder_path")" in
-                                "$project_real/.loom/worktrees"|"$project_real/.claude/worktrees") ;;
+                                "$project/.loom/worktrees"|"$project/.claude/worktrees") ;;
                                 *) record_item would_remove "$holder_path" "worktree of closed-issue branch" "$((size_kib * 1024))" ;;
                             esac
                         else

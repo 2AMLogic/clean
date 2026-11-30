@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 import pty
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -265,6 +266,7 @@ class Fleet(unittest.TestCase):
             13: (managed, f"claude agent b (pid {os.getpid()} start {live})"),
             14: (managed, f"claude agent c (pid {os.getpid()} start lun. 30 nov. 10:00:00 2026)"),
             15: (managed, f"claude agent d (pid {os.getpid()} start {other_second})"),
+            16: (managed, None),      # directory already gone: record pruned
         }
         for n, (root, lock) in holders.items():
             branch, wt = f"feature/issue-{n}", root / f"wt{n}"
@@ -273,6 +275,7 @@ class Fleet(unittest.TestCase):
             git(self.project, "worktree", "add", "-q", str(wt), branch)
             if lock:
                 git(self.project, "worktree", "lock", "--reason", lock, str(wt))
+        shutil.rmtree(managed / "wt16")
         (scratch / "wt7" / ".env").write_text("SECRET=1")
         (scratch / "wt9" / "notes.txt").write_text("work in progress")
         for top in (scratch, self.project / ".claude"):
@@ -288,7 +291,8 @@ class Fleet(unittest.TestCase):
         result = self.cli("--check", "--worktrees-only", "--project", str(self.project), "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         for n, (root, _) in holders.items():
-            self.assertTrue((root / f"wt{n}").exists())
+            self.assertEqual((root / f"wt{n}").exists(), n != 16)
+        self.assertIn("wt16", git(self.project, "worktree", "list", "--porcelain"))
         self.assertTrue(locked(scratch / "wt8"))
         self.assertTrue(locked(managed / "wt12"))
         self.assertTrue((scratch / "wt7" / ".env").exists())
@@ -307,13 +311,100 @@ class Fleet(unittest.TestCase):
         self.assertTrue((scratch / "wt7" / ".env").exists())
         self.assertTrue(locked(scratch / "wt8"))
         self.assertTrue((scratch / "wt9" / "notes.txt").exists())
-        for n in (11, 12, 15):  # stale clean, dead owner, reused PID
+        self.assertNotIn("wt16", git(self.project, "worktree", "list", "--porcelain"))
+        for n in (11, 12, 15, 16):  # stale clean, dead owner, reused PID, gone
             self.assertNotIn(f"feature/issue-{n}", branches)
             self.assertFalse((managed / f"wt{n}").exists())
         for n in (13, 14):  # live owner; localized start time is not proof of reuse
             self.assertIn(f"feature/issue-{n}", branches)
             self.assertTrue(locked(managed / f"wt{n}"))
             self.assertIn("locked by running process", reasons[str(managed / f"wt{n}")])
+
+    def closed_issue_repo(self):
+        def git(repo, *args):
+            return subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture",
+                                   "-c", "user.email=f@example.test", *args],
+                                  check=True, capture_output=True, text=True).stdout
+        self.stub("gh", 'case "$1" in issue) echo CLOSED;; esac')
+        self.stub("lsof", "exit 1")
+        remote = self.root / "remote.git"
+        git(self.root, "init", "--bare", "-b", "main", str(remote))
+        git(self.project, "init", "-b", "main")
+        git(self.project, "commit", "--allow-empty", "-m", "base")
+        git(self.project, "remote", "add", "origin", str(remote))
+        (self.project / ".git/info/exclude").write_text(".env\n")
+
+        def holder(n, wt, lock=None):
+            branch = f"feature/issue-{n}"
+            git(self.project, "branch", branch)
+            git(self.project, "push", "-q", "origin", branch)
+            git(self.project, "worktree", "add", "-q", str(wt), branch)
+            if lock:
+                git(self.project, "worktree", "lock", "--reason", lock, str(wt))
+        return git, holder
+
+    @staticmethod
+    def backdate(*tops):
+        for top in tops:
+            for root, dirs, files in os.walk(top):
+                for name in dirs + files + ["."]:
+                    os.utime(os.path.join(root, name), (1, 1), follow_symlinks=False)
+
+    def test_symlinked_managed_root_keeps_closed_issue_holders(self):
+        git, holder = self.closed_issue_repo()
+        root = self.project / ".claude/worktrees"
+        holder(21, root / "group/wt21")  # nested: only the branch step sees it
+        holder(22, root / "wt22")        # direct child of the root
+        holder(23, root / "group/wt23")  # directory later lost: prunable
+        # The root is later moved to another disk and symlinked back; git still
+        # records the holders under <project>/.claude/worktrees.
+        disk = self.root / "disk"
+        disk.mkdir()
+        root.rename(disk / "worktrees")
+        root.symlink_to(disk / "worktrees")
+        shutil.rmtree(disk / "worktrees/group/wt23")
+        for wt in ("group/wt21", "wt22"):
+            (disk / "worktrees" / wt / ".env").write_text("SECRET=1")
+        self.backdate(disk, self.project / ".claude")
+
+        for mode in (["--check"], []):
+            result = self.cli(*mode, "--worktrees-only", "--project", str(self.project), "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            items = json.loads(result.stdout)["items"]
+            self.assertEqual([i for i in items if i["status"] in ("failed", "removed", "would_remove")], [])
+            branches = git(self.project, "branch", "--format=%(refname:short)").split()
+            reasons = {i["path"]: i["reason"] for i in items if i["status"] == "kept"}
+            for n, wt in ((21, "group/wt21"), (22, "wt22"), (23, None)):
+                self.assertIn(f"feature/issue-{n}", branches)
+                if wt:
+                    self.assertTrue((disk / "worktrees" / wt / ".env").exists())
+                self.assertIn("symlinked worktree root",
+                              reasons[f"{self.project}:feature/issue-{n}"])
+            self.assertIn("wt23", git(self.project, "worktree", "list", "--porcelain"))
+
+    def test_failing_ps_keeps_live_lock_owner(self):
+        git, holder = self.closed_issue_repo()
+        live = subprocess.run(["ps", "-p", str(os.getpid()), "-o", "lstart="],
+                              capture_output=True, text=True, env={"LC_ALL": "C"}).stdout
+        lock = f"claude agent a (pid {os.getpid()} start {' '.join(live.split())})"
+        nested = self.project / ".claude/worktrees/group/wt31"
+        direct = self.project / ".loom/worktrees/wt32"
+        holder(31, nested, lock)
+        holder(32, direct, lock)
+        self.backdate(self.project / ".claude", self.project / ".loom")
+        self.stub("ps", "exit 1")  # e.g. a sandbox that denies process listing
+
+        result = self.cli("--worktrees-only", "--project", str(self.project), "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        items = json.loads(result.stdout)["items"]
+        reasons = {i["path"]: i["reason"] for i in items if i["status"] == "kept"}
+        listing = git(self.project, "worktree", "list", "--porcelain")
+        branches = git(self.project, "branch", "--format=%(refname:short)").split()
+        for n, wt in ((31, nested), (32, direct)):
+            self.assertTrue(wt.exists())
+            self.assertIn("locked", listing.split(f"worktree {wt}\n", 1)[1].split("\n\n", 1)[0])
+            self.assertIn(f"feature/issue-{n}", branches)
+            self.assertIn("ps unavailable", reasons[str(wt)])
 
     def test_offline_worktree_phase(self):
         self.stub("gh", "exit 1")
