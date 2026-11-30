@@ -240,8 +240,10 @@ record_item() { printf '%s\0' "$1" "$2" "$3" "${4:-0}" >> "$CLEAN_EVENT_FILE"; }
 step_failed() { term_line failed "  Failed" "  $1 ($2)" >&2; record_item failed "$1" "$2"; }
 keep_item() { term_line kept "  Kept" "  $1 ($2)"; record_item kept "$1" "$2"; }
 
+# Every mode: read-only probes (git status) may otherwise refresh a worktree
+# index, which bumps its mtime and makes an idle tree look recently active.
+export GIT_OPTIONAL_LOCKS=0
 if [ "$CHECK_MODE" = true ]; then
-    export GIT_OPTIONAL_LOCKS=0  # git status may otherwise refresh a worktree index
     run_mode="Dry run"
 else
     run_mode="Disk cleanup"
@@ -315,21 +317,30 @@ is_older_than_hours() {
 # bump it, so root-mtime-only staleness flags actively-used worktrees as
 # "stale". These return 0 (true) if ANYTHING in the tree (including .git —
 # commits and fetches count as activity) was modified within the window.
+# Git bookkeeping that a read-only probe can rewrite (index, index.lock,
+# FETCH_HEAD, worktrees/*/index) is pruned so earlier scans cannot keep a tree
+# looking active; so is the mtime of the gitdir directories that hold them
+# (.git, .git/worktrees/<name>), which an index rewrite (lock + rename) bumps.
+# Commits, ref updates, logs, HEAD and work-tree files still count.
 # -print -quit exits on the first recent path found, so live trees are cheap.
-has_recent_activity_days() {
+# A find error reports "recent activity" so the caller keeps the item.
+has_recent_activity_find() {
     local dir="$1"
-    local days="$2"
+    shift
     local found
-    found=$(/usr/bin/find "$dir" -mtime -"$days" -print -quit) || return 0
+    found=$(/usr/bin/find "$dir" \( -path '*/.git/index' -o -path '*/.git/index.lock' \
+        -o -path '*/.git/FETCH_HEAD' -o -path '*/.git/worktrees/*/index' \) -prune \
+        -o "$@" ! \( -type d \( -name .git -o -path '*/.git/worktrees/*' ! -path '*/.git/worktrees/*/*' \) \) \
+        -print -quit) || return 0
     [ -n "$found" ]
 }
 
+has_recent_activity_days() {
+    has_recent_activity_find "$1" -mtime -"$2"
+}
+
 has_recent_activity_hours() {
-    local dir="$1"
-    local hours="$2"
-    local found
-    found=$(/usr/bin/find "$dir" -mmin -"$(( hours * 60 ))" -print -quit) || return 0
-    [ -n "$found" ]
+    has_recent_activity_find "$1" -mmin -"$(( $2 * 60 ))"
 }
 
 source "$SCRIPT_DIR/scripts/build-artifacts.sh"
