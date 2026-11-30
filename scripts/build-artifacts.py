@@ -17,6 +17,13 @@ def raise_error(error):
     raise error
 
 
+def skip_vanished(error):
+    # Agents create and remove worktrees while we scan; a directory that
+    # disappears mid-walk simply holds no builds.
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
 def git(project, *args):
     # A caller's index or worktree override must not redirect a safety check.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -139,7 +146,7 @@ def emit_paths(*paths):
 
 
 def lake_builds(project, explicit):
-    for root, dirs, files in os.walk(project, onerror=raise_error):
+    for root, dirs, files in os.walk(project, onerror=skip_vanished):
         root = Path(root)
         if explicit and root != project and (".git" in dirs or ".git" in files):
             dirs.clear()
@@ -148,7 +155,10 @@ def lake_builds(project, explicit):
             lake = root / ".lake"
             build = lake / "build"
             if not lake.is_symlink() and not build.is_symlink() and build.is_dir():
-                emit_paths(build, identity(build), owning_checkout(root) or project)
+                try:
+                    emit_paths(build, identity(build), owning_checkout(root) or project)
+                except FileNotFoundError:
+                    pass  # removed between listing and inspection
         dirs[:] = [d for d in dirs if d not in BUILD_DIRS]
 
 

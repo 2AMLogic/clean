@@ -234,6 +234,50 @@ class Fleet(unittest.TestCase):
         self.assertIn("symlinked worktree root", reasons)
         git(clone, "rev-parse", "--verify", "private")
 
+    def test_closed_issue_branches_held_by_external_worktrees(self):
+        def git(repo, *args):
+            return subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture",
+                                   "-c", "user.email=f@example.test", *args],
+                                  check=True, capture_output=True, text=True).stdout
+        self.stub("gh", 'case "$1" in issue) echo CLOSED;; esac')
+        self.stub("lsof", "exit 1")
+        remote = self.root / "remote.git"
+        git(self.root, "init", "--bare", "-b", "main", str(remote))
+        git(self.project, "init", "-b", "main")
+        git(self.project, "commit", "--allow-empty", "-m", "base")
+        git(self.project, "remote", "add", "origin", str(remote))
+        scratch = self.root / "scratch"
+        live = subprocess.run(["ps", "-p", str(os.getpid()), "-o", "lstart="],
+                              capture_output=True, text=True).stdout.strip()
+        locks = {7: None, 8: "claude agent a (pid 999999 start Tue Oct 27 23:12:16 2026)",
+                 9: f"claude agent b (pid {os.getpid()} start {live})", 10: None}
+        for n, lock in locks.items():
+            branch, wt = f"feature/issue-{n}", scratch / f"wt{n}"
+            git(self.project, "branch", branch)
+            git(self.project, "push", "-q", "origin", branch)
+            git(self.project, "worktree", "add", "-q", str(wt), branch)
+            if lock:
+                git(self.project, "worktree", "lock", "--reason", lock, str(wt))
+        (scratch / "wt10" / "notes.txt").write_text("work in progress")
+        for root, dirs, files in os.walk(scratch):
+            for name in dirs + files + ["."]:
+                os.utime(os.path.join(root, name), (1, 1))
+        result = self.cli("--worktrees-only", "--project", str(self.project), "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        items = json.loads(result.stdout)["items"]
+        self.assertEqual([i for i in items if i["status"] == "failed"], [])
+        branches = git(self.project, "branch", "--format=%(refname:short)").split()
+        self.assertNotIn("feature/issue-7", branches)  # stale, clean holder removed
+        self.assertNotIn("feature/issue-8", branches)  # lock owner long gone
+        self.assertIn("feature/issue-9", branches)     # lock owner still running
+        self.assertIn("feature/issue-10", branches)    # holder has uncommitted work
+        self.assertFalse((scratch / "wt7").exists())
+        self.assertFalse((scratch / "wt8").exists())
+        self.assertTrue((scratch / "wt9").exists())
+        self.assertTrue((scratch / "wt10" / "notes.txt").exists())
+        reasons = {i["path"]: i["reason"] for i in items if i["status"] == "kept"}
+        self.assertIn("locked by running process", reasons[str(scratch / "wt9")])
+
     def test_offline_worktree_phase(self):
         self.stub("gh", "exit 1")
         result = self.cli("--worktrees-only", "--json", "--project", str(self.project))
