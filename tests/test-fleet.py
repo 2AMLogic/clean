@@ -246,37 +246,74 @@ class Fleet(unittest.TestCase):
         git(self.project, "init", "-b", "main")
         git(self.project, "commit", "--allow-empty", "-m", "base")
         git(self.project, "remote", "add", "origin", str(remote))
+        (self.project / ".git/info/exclude").write_text(".env\n")
         scratch = self.root / "scratch"
+        managed = self.project / ".claude/worktrees/group"
         live = subprocess.run(["ps", "-p", str(os.getpid()), "-o", "lstart="],
-                              capture_output=True, text=True).stdout.strip()
-        locks = {7: None, 8: "claude agent a (pid 999999 start Tue Oct 27 23:12:16 2026)",
-                 9: f"claude agent b (pid {os.getpid()} start {live})", 10: None}
-        for n, lock in locks.items():
-            branch, wt = f"feature/issue-{n}", scratch / f"wt{n}"
+                              capture_output=True, text=True, env={"LC_ALL": "C"}).stdout
+        live = " ".join(live.split())
+        other_second = live[:-7] + ("%02d" % ((int(live[-7:-5]) + 1) % 60)) + live[-5:]
+        dead = "claude agent a (pid 999999 start Tue Oct 27 23:12:16 2026)"
+        holders = {
+            # External holders: never unlocked, pruned or removed.
+            7: (scratch, None),       # stale and clean, but holds an ignored .env
+            8: (scratch, dead),       # lock owner long gone
+            9: (scratch, None),       # uncommitted work
+            # Managed-root holders (nested so only the branch step sees them).
+            11: (managed, None),      # stale and clean: removed
+            12: (managed, dead),      # lock owner gone: unlocked and removed
+            13: (managed, f"claude agent b (pid {os.getpid()} start {live})"),
+            14: (managed, f"claude agent c (pid {os.getpid()} start lun. 30 nov. 10:00:00 2026)"),
+            15: (managed, f"claude agent d (pid {os.getpid()} start {other_second})"),
+        }
+        for n, (root, lock) in holders.items():
+            branch, wt = f"feature/issue-{n}", root / f"wt{n}"
             git(self.project, "branch", branch)
             git(self.project, "push", "-q", "origin", branch)
             git(self.project, "worktree", "add", "-q", str(wt), branch)
             if lock:
                 git(self.project, "worktree", "lock", "--reason", lock, str(wt))
-        (scratch / "wt10" / "notes.txt").write_text("work in progress")
-        for root, dirs, files in os.walk(scratch):
-            for name in dirs + files + ["."]:
-                os.utime(os.path.join(root, name), (1, 1))
+        (scratch / "wt7" / ".env").write_text("SECRET=1")
+        (scratch / "wt9" / "notes.txt").write_text("work in progress")
+        for top in (scratch, self.project / ".claude"):
+            for root, dirs, files in os.walk(top):
+                for name in dirs + files + ["."]:
+                    os.utime(os.path.join(root, name), (1, 1))
+
+        def locked(wt):
+            return "locked" in git(self.project, "worktree", "list", "--porcelain").split(
+                f"worktree {wt}\n", 1)[1].split("\n\n", 1)[0]
+
+        # --check touches nothing: holders and dead-owner locks stay as they are.
+        result = self.cli("--check", "--worktrees-only", "--project", str(self.project), "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for n, (root, _) in holders.items():
+            self.assertTrue((root / f"wt{n}").exists())
+        self.assertTrue(locked(scratch / "wt8"))
+        self.assertTrue(locked(managed / "wt12"))
+        self.assertTrue((scratch / "wt7" / ".env").exists())
+
         result = self.cli("--worktrees-only", "--project", str(self.project), "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         items = json.loads(result.stdout)["items"]
         self.assertEqual([i for i in items if i["status"] == "failed"], [])
         branches = git(self.project, "branch", "--format=%(refname:short)").split()
-        self.assertNotIn("feature/issue-7", branches)  # stale, clean holder removed
-        self.assertNotIn("feature/issue-8", branches)  # lock owner long gone
-        self.assertIn("feature/issue-9", branches)     # lock owner still running
-        self.assertIn("feature/issue-10", branches)    # holder has uncommitted work
-        self.assertFalse((scratch / "wt7").exists())
-        self.assertFalse((scratch / "wt8").exists())
-        self.assertTrue((scratch / "wt9").exists())
-        self.assertTrue((scratch / "wt10" / "notes.txt").exists())
         reasons = {i["path"]: i["reason"] for i in items if i["status"] == "kept"}
-        self.assertIn("locked by running process", reasons[str(scratch / "wt9")])
+        for n in (7, 8, 9):
+            self.assertIn(f"feature/issue-{n}", branches)
+            self.assertTrue((scratch / f"wt{n}").exists())
+            self.assertIn("outside managed roots",
+                          reasons[f"{self.project}:feature/issue-{n}"])
+        self.assertTrue((scratch / "wt7" / ".env").exists())
+        self.assertTrue(locked(scratch / "wt8"))
+        self.assertTrue((scratch / "wt9" / "notes.txt").exists())
+        for n in (11, 12, 15):  # stale clean, dead owner, reused PID
+            self.assertNotIn(f"feature/issue-{n}", branches)
+            self.assertFalse((managed / f"wt{n}").exists())
+        for n in (13, 14):  # live owner; localized start time is not proof of reuse
+            self.assertIn(f"feature/issue-{n}", branches)
+            self.assertTrue(locked(managed / f"wt{n}"))
+            self.assertIn("locked by running process", reasons[str(managed / f"wt{n}")])
 
     def test_offline_worktree_phase(self):
         self.stub("gh", "exit 1")

@@ -378,11 +378,20 @@ has_unpushed_work() {
 }
 
 # A locked worktree is only safe to unlock when its lock names an owner process
-# that no longer exists. Claude Code writes `... (pid N start <lstart>)`; a PID
-# that is gone, or reused by a process started at a different time, is stale.
+# that no longer exists. Claude Code writes `... (pid N start <lstart>)`.
 # Any other lock is the owner's explicit request to keep the worktree.
+#
+# Fail-safe rule for a PID that is still alive: `ps -o lstart=` output depends
+# on the locale and timezone, and the lock may have been written under different
+# ones, so a start time that merely looks different does not prove the PID was
+# reused. We treat the PID as reused only when both timestamps have the C-locale
+# shape `Www Mmm D HH:MM:SS YYYY` and their seconds differ (timezone offsets are
+# whole minutes, so seconds are the same in every timezone). Anything else (no
+# recorded start, an unparseable or localized timestamp, matching seconds) keeps
+# the worktree. A reused PID can therefore keep a worktree locked forever; that
+# is acceptable, unlocking a live owner's worktree is not.
 release_stale_lock() {
-    local project="$1" wt="$2" git_dir reason pid start now
+    local project="$1" wt="$2" git_dir reason pid start now shape start_s now_s
     git_dir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || return 0
     [ -f "$git_dir/locked" ] || return 0
     reason=$(head -1 "$git_dir/locked")
@@ -392,12 +401,18 @@ release_stale_lock() {
         keep_item "$wt" "locked: ${reason:-no reason given}"
         return 1
     fi
-    now=$(ps -p "$pid" -o lstart= 2>/dev/null) || true
-    # Word-split both timestamps to normalize ps's padding before comparing.
-    # shellcheck disable=SC2086
-    if [ -n "$now" ] && { [ -z "$start" ] || [ "$(echo $now)" = "$(echo $start)" ]; }; then
-        keep_item "$wt" "locked by running process $pid"
-        return 1
+    now=$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null) || true
+    if [ -n "$now" ]; then
+        # Collapse ps's padding without word-splitting (no glob expansion).
+        now=$(printf '%s' "$now" | tr -s ' ' | sed 's/^ //; s/ $//')
+        start=$(printf '%s' "$start" | tr -s ' ' | sed 's/^ //; s/ $//')
+        shape='^[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$'
+        start_s=$(grep -E "$shape" <<< "$start" | sed -E 's/.*:([0-9]{2}) [0-9]{4}$/\1/') || true
+        now_s=$(grep -E "$shape" <<< "$now" | sed -E 's/.*:([0-9]{2}) [0-9]{4}$/\1/') || true
+        if [ -z "$start_s" ] || [ -z "$now_s" ] || [ "$start_s" = "$now_s" ]; then
+            keep_item "$wt" "locked by running process $pid"
+            return 1
+        fi
     fi
     [ "$CHECK_MODE" = true ] && return 0
     if ! (cd "$project" && git worktree unlock "$wt"); then
@@ -1291,14 +1306,29 @@ for project in "${PROJECTS[@]}"; do
                     keep_item "$project:$branch" "commits unavailable on a remote"
                     continue
                 fi
-                # git refuses to delete a branch checked out in any worktree,
-                # including scratch worktrees outside the project. Remove a
-                # stale holder first (same safety bar as other worktrees);
-                # otherwise keep the branch with a reason instead of failing.
+                # git refuses to delete a branch checked out in any worktree.
+                # Only a holder under this project's managed worktree roots may
+                # be removed here (same safety bar as other worktrees). A holder
+                # anywhere else may be a hand-made worktree, and `git worktree
+                # remove` would also delete its git-ignored files (.env, local
+                # databases), which the WIP checks cannot see. Keep the branch
+                # with a reason instead; cleaning outside worktrees is not this
+                # step's job.
                 holder=$(branch_worktree "$project" "$branch")
                 if [ -n "$holder" ]; then
                     holder_path=$(head -1 <<< "$holder")
+                    project_real=$(cd "$project" && pwd -P)
+                    case "$holder_path/" in
+                        "$project_real/.loom/worktrees/"*|"$project_real/.claude/worktrees/"*) ;;
+                        *)
+                            keep_item "$project:$branch" "checked out in worktree outside managed roots: $holder_path"
+                            continue ;;
+                    esac
                     if [ "$(sed -n 2p <<< "$holder")" = prunable ]; then
+                        # The holder's directory is already gone. Note that
+                        # `git worktree prune` clears the records of every
+                        # missing, unlocked worktree in this repo, not just this
+                        # one (metadata only; no files are touched).
                         [ "$CHECK_MODE" = true ] || git -C "$project" worktree prune
                     elif [ ! -d "$holder_path" ]; then
                         keep_item "$project:$branch" "checked out in unreachable worktree $holder_path"
@@ -1310,9 +1340,10 @@ for project in "${PROJECTS[@]}"; do
                     else
                         size_kib=$(get_size_kib "$holder_path") || size_kib=0
                         if [ "$CHECK_MODE" = true ]; then
-                            # Managed worktrees were already previewed above.
-                            case "$holder_path/" in
-                                "$project/.loom/worktrees/"*|"$project/.claude/worktrees/"*) ;;
+                            # Direct children of a managed root were already
+                            # previewed by the worktree pass above.
+                            case "$(dirname "$holder_path")" in
+                                "$project_real/.loom/worktrees"|"$project_real/.claude/worktrees") ;;
                                 *) record_item would_remove "$holder_path" "worktree of closed-issue branch" "$((size_kib * 1024))" ;;
                             esac
                         else
