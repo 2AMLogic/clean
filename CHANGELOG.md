@@ -7,9 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
 ### Added
 
+- Stale linked worktrees are found wherever they live: every worktree git lists for a workspace repo is a candidate, including ones on another volume or under a temporary directory. They are removed with `git worktree remove`, and the parent directories that removal empties are removed too. (#29)
+- Outside `.loom/worktrees` and `.claude/worktrees`, a worktree is kept if it holds a git-ignored file that may be the only copy, such as `.env`. Only ignored directories with a known build-output name (`node_modules`, `target`, `.venv`, and others listed in the README) and Loom's own `.loom-managed` marker are let through. The same check now applies to worktrees directly under `/private/tmp`. (#29, #44, #57)
+- An optional config file, `~/.config/clean/config.toml`, sets workspace directories (more than one is allowed), projects to keep, and age thresholds. `--show-config` prints each setting and where it came from. (#34)
 - Keep complete output from the five most recent cleanup runs in `~/.clean/logs/`, including previews and scheduled runs.
+
+### Changed
+
+- `CLEAN_PROJECT_DIR`, `--project` and `CLEAN_PROJECTS` are refused when they name `/`, the home directory, one of its parents, or a protected home folder such as `~/Library`. These selections now need `python3` and `scripts/config.py`; if the check cannot run, `clean` exits with status 2 before cleaning anything. (#40)
+- A worktree is kept when it contains another git repository, a file marked skip-worktree or assume-unchanged, an unfinished rebase, merge, cherry-pick, revert or bisect, or per-worktree refs. A dependency that Lake cloned to `.lake/packages` is the exception: it keeps the worktree only when it holds local work itself. (#29, #46)
+- A closed issue's branch that is still checked out in a worktree is kept and reported, instead of failing the run. A worktree lock is released only when the process named in it is gone. (#35)
+- Worktree cleanup runs without the `gh` CLI. Only the closed-issue checks are skipped.
+
+### Fixed
+
+- Records of worktrees on an unmounted volume are no longer pruned. A repo's missing-worktree records are pruned only when every missing directory is proven deleted, and `--check` lists them first. (#37)
+- `--check` previews a closed-issue branch as removed when the run would first remove or prune the worktree holding it. (#38)
+- Git's own bookkeeping, and the safety checks themselves, no longer make an idle worktree look recently used. (#36)
+- A config workspace directory replaced by a symlink after validation is refused instead of scanned. (#41)
+- A command-line tool linked onto `PATH` protects its project's build output even when the link spells the project path differently, for example in another letter case. (#42)
 
 ## [0.5.0] - 2026-11-21
 
