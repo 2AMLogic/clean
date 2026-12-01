@@ -125,6 +125,12 @@ esac
             runner = home / "clean script"
             runner.write_text('#!/bin/sh\n[ "$#" = 0 ] || exit 30\nexit 4\n')
             runner.chmod(0o700)
+            # CLEAN_PROJECTS="relative" must be made absolute in the job, and
+            # install refuses a project that does not exist (as a run would),
+            # so resolve it inside the temporary directory, where it exists.
+            (home / "relative").mkdir()
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(tmp)
             with patch.dict(os.environ, HOME=tmp, PATH=str(mockdir) + ":/usr/bin:/bin",
                             CLEAN_LOW_DISK_GIB="999999", CLEAN_SCRATCH_PATTERN="review-*.tmp",
                             CLEAN_PROJECTS="relative", CARGO_BUILD_TARGET_DIR="cargo-cache"), patch.object(schedule, "SCRIPT", runner), \
@@ -152,6 +158,31 @@ esac
                     with self.assertRaises(subprocess.CalledProcessError):
                         schedule.main(["install"])
                     self.assertFalse(plist.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "launchd schedules require macOS")
+    def test_refused_install_from_command_line(self):
+        cleanup = Path(__file__).resolve().parents[1] / "cleanup.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            mockdir = home / "tools"
+            mockdir.mkdir()
+            mock = mockdir / "launchctl"
+            mock.write_text('#!/bin/sh\ntouch "$HOME/launchctl-called"\n')
+            mock.chmod(0o700)
+            env = dict(os.environ, HOME=tmp, PATH=str(mockdir) + ":/usr/bin:/bin",
+                       CLEAN_PROJECTS="missing", PYTHONDONTWRITEBYTECODE="1")
+            env.pop("CLEAN_CONFIG", None)
+            env.pop("XDG_CONFIG_HOME", None)
+            result = subprocess.run(["/bin/bash", str(cleanup), "schedule", "install"], cwd=tmp,
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            lines = result.stderr.splitlines()
+            self.assertEqual(len(lines), 1, result.stderr)
+            self.assertTrue(lines[0].startswith("clean: project "), result.stderr)
+            self.assertIn("refusing to clean it", lines[0])
+            self.assertFalse((home / f"Library/LaunchAgents/{schedule.LABEL}.plist").exists())
+            self.assertFalse((home / "launchctl-called").exists())
 
 
 if __name__ == "__main__":
