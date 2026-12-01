@@ -305,6 +305,20 @@ and Python virtual environments by their Cargo cache tag or `pyvenv.cfg`. Linked
 checkouts keep their local Cargo and venv output. These build passes check for
 tracked or non-ignored work, nested repositories and mounted filesystems.
 
+One kind of nested repository does not keep its worktree: a dependency that
+Lake cloned to `.lake/packages/<dep>`, when the same WIP check finds nothing
+in it. Otherwise no worktree of a Lean project could ever be cleaned. The
+checkout must be a clone of its own (a real `.git` directory, with no
+`core.worktree` or shared-repository redirection) whose remote URLs are all
+`https`, `http`, `ssh`, `git` or `user@host:path`, and the `Kept` line names
+it when it fails, for
+example `nested repository: .lake/packages/mathlib (uncommitted/unpushed)`.
+In such a checkout a commit that any tag contains counts as being on the
+remote, because Lake fetches upstream tags that sit on no branch; a tag you
+made there by hand therefore protects nothing. SwiftPM's
+`.build/checkouts/<dep>` always keeps its worktree, because its `origin` is
+a mirror inside the same `.build` directory.
+
 Config-file discovery uses Python’s TOML reader or `tomli`, including the copy
 shipped with the macOS developer tools’ Python 3.9.
 

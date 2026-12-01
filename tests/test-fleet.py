@@ -551,6 +551,149 @@ class Fleet(unittest.TestCase):
             self.assertTrue((r / "vol/pair").is_dir())  # still the parent of registered wt62
             self.assertTrue(ext.is_dir())
 
+    def test_dependency_checkouts_keep_their_host_only_with_local_work(self):
+        git, holder, commit = self.hidden_data_repo()
+        with (self.project / ".git/info/exclude").open("a") as f:
+            f.write(".lake/\n.build/\nvendor/\n")
+        upstream = self.root / "dep.git"
+        git(self.root, "init", "-q", "--bare", "-b", "main", str(upstream))
+        seed = self.root / "dep-seed"
+        git(self.root, "clone", "-q", str(upstream), str(seed))
+        (seed / "lib.lean").write_text("theorem t : True := trivial\n")
+        git(seed, "add", "lib.lean")
+        commit(seed, "release")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        # An upstream tag on no branch, as nightly and release tags often are.
+        commit(seed, "nightly")
+        git(seed, "tag", "nightly-1")
+        git(seed, "push", "-q", "origin", "nightly-1")
+
+        def dep(path, url="https://example.invalid/dep.git"):
+            git(self.root, "clone", "-q", str(upstream), str(path))
+            git(path, "remote", "set-url", "origin", url)  # as Lake records it
+            for key, value in (("gc.auto", "0"), ("maintenance.auto", "false")):
+                git(path, "config", key, value)
+            return path
+
+        managed, ext = self.project / ".loom/worktrees", self.root / "ext"
+        removed = [(managed / "agent-300", "worktree"), (ext / "wt302", "external worktree")]
+        holder(300, removed[0][0])
+        d = dep(removed[0][0] / ".lake/packages/mathlib")
+        (d / ".git/info/exclude").write_text(".lake/\n")
+        dep(removed[0][0] / ".lake/packages/mathlib/.lake/packages/batteries")
+        holder(302, removed[1][0])
+        d = dep(removed[1][0] / "proofs/.lake/packages/mathlib")
+        git(d, "checkout", "-q", "nightly-1")  # detached at the tag-only commit
+
+        def nested(path, why=""):
+            return f"nested repository: {path}{why}"
+
+        wip = " (uncommitted/unpushed"
+        cases = {
+            310: (managed / "agent-310", nested(".lake/packages/mathlib", wip)),   # local commit
+            311: (managed / "agent-311", nested(".lake/packages/mathlib", wip)),   # edited file
+            312: (managed / "agent-312", nested(".lake/packages/mathlib", wip)),   # untracked file
+            313: (managed / "agent-313", nested(".lake/packages/mathlib", wip)),   # stash
+            314: (ext / "wt314", nested(".lake/packages/mathlib", wip)),           # local branch
+            # SwiftPM: origin is a mirror inside the same .build directory.
+            301: (managed / "agent-301", nested("ios/.build/checkouts/swift-log")),
+            # A remote on this machine may lie inside the tree being removed.
+            321: (managed / "agent-321", nested(".lake/packages/mathlib", " (remote origin is not a network URL)")),
+            322: (managed / "agent-322", nested(".lake/packages/mathlib", " (remote origin is not a network URL)")),
+            # Git reads a URL with "/" before its first ":" as a relative path.
+            326: (managed / "agent-326", nested(".lake/packages/mathlib", " (remote origin is not a network URL)")),
+            # core.worktree: git status would look at another directory.
+            327: (managed / "agent-327", nested(".lake/packages/mathlib", " (not a clone of its own)")),
+            323: (managed / "agent-323", nested(".lake/packages/mathlib", " (no remote)")),
+            # .git is a file: refs and stash live elsewhere, here inside the host.
+            324: (managed / "agent-324", nested(".lake/packages/mathlib", " (not a clone of its own)")),
+            # A .git that git does not recognise would be judged as its host.
+            325: (managed / "agent-325", nested(".lake/packages/mathlib", " (not a clone of its own)")),
+            # The same tag-only clone anywhere else is an ordinary nested repo.
+            320: (managed / "agent-320", nested("tools/mathlib")),
+            # Not a dependency checkout: one level off, or another directory.
+            315: (managed / "agent-315", nested(".lake/packages")),
+            316: (managed / "agent-316", nested(".lake/build/mathlib")),
+            317: (managed / "agent-317", nested("vendor/packages/mathlib")),
+            # A dependency holding a repository that is not one.
+            318: (managed / "agent-318", nested(".lake/packages/mathlib/scratch")),
+            # A dependency whose .git cannot be read.
+            319: (managed / "agent-319", nested(".lake/packages/broken", wip)),
+        }
+        for n, (wt, _) in cases.items():
+            holder(n, wt)
+        data = []
+        d = dep(cases[310][0] / ".lake/packages/mathlib")
+        (d / "local.lean").write_text("only copy")
+        git(d, "add", "local.lean")
+        commit(d, "local-only commit")
+        d = dep(cases[311][0] / ".lake/packages/mathlib")
+        (d / "lib.lean").write_text("edited, only copy")
+        data.append(d / "lib.lean")
+        d = dep(cases[312][0] / ".lake/packages/mathlib")
+        (d / "notes.txt").write_text("only copy")
+        data.append(d / "notes.txt")
+        d = dep(cases[313][0] / ".lake/packages/mathlib")
+        (d / "lib.lean").write_text("stashed, only copy")
+        git(d, "-c", "user.name=F", "-c", "user.email=f@example.test", "stash", "-q")
+        dep(cases[301][0] / "ios/.build/checkouts/swift-log")
+        dep(cases[321][0] / ".lake/packages/mathlib", url=str(upstream))
+        d = dep(cases[322][0] / ".lake/packages/mathlib")
+        git(d, "remote", "set-url", "--push", "origin", f"file://{upstream}")
+        d = dep(cases[326][0] / ".lake/packages/mathlib", url="mirrors@local/dep:v1.git")
+        git(self.root, "init", "-q", "--bare", str(d / "mirrors@local/dep:v1.git"))
+        (d / ".git/info/exclude").write_text("mirrors@local/\n")
+        data.append(d / "mirrors@local/dep:v1.git/HEAD")
+        d = dep(cases[327][0] / ".lake/packages/mathlib")
+        git(self.root, "clone", "-q", str(upstream), str(self.root / "elsewhere"))
+        git(d, "config", "core.worktree", str(self.root / "elsewhere"))
+        (d / "lib.lean").write_text("edited, only copy")
+        (d / "notes.txt").write_text("only copy")
+        data += [d / "notes.txt", d / "lib.lean"]
+        d = dep(cases[323][0] / ".lake/packages/mathlib")
+        git(d, "tag", "kept-by-tag")
+        git(d, "remote", "remove", "origin")
+        d = cases[324][0] / ".lake/packages/mathlib"
+        d.parent.mkdir(parents=True)
+        (cases[324][0] / ".lake/store").mkdir()
+        git(self.root, "clone", "-q", "--separate-git-dir",
+            str(cases[324][0] / ".lake/store/mathlib.git"), str(upstream), str(d))
+        git(d, "remote", "set-url", "origin", "https://example.invalid/dep.git")
+        (d / "lib.lean").write_text("stashed, only copy")
+        git(d, "-c", "user.name=F", "-c", "user.email=f@example.test", "stash", "-q")
+        d = dep(cases[325][0] / ".lake/packages/mathlib")
+        (d / "local.lean").write_text("only copy")
+        git(d, "add", "local.lean")
+        commit(d, "local-only commit")
+        (d / ".git/HEAD").write_text("")
+        data.append(d / ".git/objects")
+        d = dep(cases[314][0] / ".lake/packages/mathlib")
+        git(d, "checkout", "-q", "-b", "wip")
+        (d / "wip.swift").write_text("only copy")
+        git(d, "add", "wip.swift")
+        commit(d, "local-only branch")
+        git(d, "checkout", "-q", "main")
+        with (self.project / ".git/info/exclude").open("a") as f:
+            f.write("tools/\n")
+        dep(cases[320][0] / "tools/mathlib")
+        dep(cases[315][0] / ".lake/packages")
+        dep(cases[316][0] / ".lake/build/mathlib")
+        dep(cases[317][0] / "vendor/packages/mathlib")
+        d = dep(cases[318][0] / ".lake/packages/mathlib")
+        git(d, "init", "-q", str(d / "scratch"))
+        (d / ".git/info/exclude").write_text("scratch/\n")
+        (d / "scratch/only.txt").write_text("only copy")
+        data.append(d / "scratch/only.txt")
+        broken = cases[319][0] / ".lake/packages/broken"
+        broken.mkdir(parents=True)
+        (broken / ".git").write_text("gitdir: /nonexistent/clean-fixture\n")
+        (broken / "only.txt").write_text("only copy")
+        data.append(broken / "only.txt")
+        self.backdate(self.project / ".loom", ext)
+        self.assert_kept_with_data(cases, data, removed=removed)
+        for n in (310, 313, 314):  # commits and stashes survive in the nested .git
+            self.assertTrue((cases[n][0] / cases[n][1].split(": ")[1].split(" (")[0] / ".git").is_dir())
+
     def hidden_data_repo(self):
         """A repo whose main branch tracks ordinary folders named venv/target."""
         git, holder = self.closed_issue_repo()
@@ -574,6 +717,9 @@ class Fleet(unittest.TestCase):
     def nested_repo(self, path, commit):
         path.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(path)], check=True)
+        # Background maintenance would touch the repo after backdate().
+        for key, value in (("gc.auto", "0"), ("maintenance.auto", "false")):
+            subprocess.run(["git", "-C", str(path), "config", key, value], check=True)
         (path / "local.txt").write_text("only copy")
         commit(path, "local-only commit")
 
