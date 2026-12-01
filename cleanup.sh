@@ -476,10 +476,12 @@ dependency_checkout() {
 # tag, and many (nightly and release tags) sit on no remote branch. Nothing
 # reachable from a tag is protected there, including a tag made by hand.
 # In return the checkout must be a clone of its own with a remote elsewhere:
-# its .git is a real directory that git resolves to (a .git file, or a .git
-# git does not recognise, would have the probes below judge another
-# repository or skip the full-clone checks), and every remote URL points
-# off this machine (a local path may lie inside the tree being removed).
+# its .git is a real directory that is git's git dir, common dir and the
+# .git of its working tree (a .git file, a .git git does not recognise, a
+# commondir or core.worktree redirection would have the probes below judge
+# another repository or another directory, or skip the full-clone checks),
+# and every remote URL is https, http, ssh or git, or user@host:path (a
+# local path may lie inside the tree being removed).
 unpushed_reason() (
     set -o pipefail
     wt="$1"
@@ -494,7 +496,11 @@ unpushed_reason() (
         if [ ! -d "$wt/.git" ] || [ -L "$wt/.git" ] \
            || ! own=$(cd "$wt/.git" 2>/dev/null && pwd -P) \
            || ! resolved=$(cd "$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" 2>/dev/null && pwd -P) \
-           || [ "$resolved" != "$own" ]; then
+           || [ "$resolved" != "$own" ] \
+           || ! common=$(cd "$wt" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P) \
+           || [ "$common" != "$own" ] \
+           || ! top=$(cd "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null && pwd -P) \
+           || [ "$top/.git" != "$own" ]; then
             echo "not a clone of its own"; exit 0
         fi
         if ! names=$(git -C "$wt" remote) || [ -z "$names" ]; then
@@ -506,11 +512,17 @@ unpushed_reason() (
                 echo "could not read remote $name"; exit 0
             fi
             while IFS= read -r url; do
+                # Git reads anything with a "/" before its first ":" as a
+                # local path, so only a slash-free user@host counts as scp form.
                 case "$url" in
-                    ""|/*|.*|~*|file:*|*' '*)
-                        echo "remote $name is a local path"; exit 0 ;;
-                    *://?*|*@*:*) ;;
-                    *)  echo "remote $name is a local path"; exit 0 ;;
+                    https://?*|http://?*|ssh://?*|git://?*) ;;
+                    *://*|*::*|*/*:*|*' '*)
+                        echo "remote $name is not a network URL"; exit 0 ;;
+                    ?*@?*:?*)
+                        case "${url%%:*}" in
+                            */*) echo "remote $name is not a network URL"; exit 0 ;;
+                        esac ;;
+                    *)  echo "remote $name is not a network URL"; exit 0 ;;
                 esac
             done <<< "$urls"$'\n'"$pushurls"
         done <<< "$names"

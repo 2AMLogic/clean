@@ -598,8 +598,12 @@ class Fleet(unittest.TestCase):
             # SwiftPM: origin is a mirror inside the same .build directory.
             301: (managed / "agent-301", nested("ios/.build/checkouts/swift-log")),
             # A remote on this machine may lie inside the tree being removed.
-            321: (managed / "agent-321", nested(".lake/packages/mathlib", " (remote origin is a local path)")),
-            322: (managed / "agent-322", nested(".lake/packages/mathlib", " (remote origin is a local path)")),
+            321: (managed / "agent-321", nested(".lake/packages/mathlib", " (remote origin is not a network URL)")),
+            322: (managed / "agent-322", nested(".lake/packages/mathlib", " (remote origin is not a network URL)")),
+            # Git reads a URL with "/" before its first ":" as a relative path.
+            326: (managed / "agent-326", nested(".lake/packages/mathlib", " (remote origin is not a network URL)")),
+            # core.worktree: git status would look at another directory.
+            327: (managed / "agent-327", nested(".lake/packages/mathlib", " (not a clone of its own)")),
             323: (managed / "agent-323", nested(".lake/packages/mathlib", " (no remote)")),
             # .git is a file: refs and stash live elsewhere, here inside the host.
             324: (managed / "agent-324", nested(".lake/packages/mathlib", " (not a clone of its own)")),
@@ -636,6 +640,16 @@ class Fleet(unittest.TestCase):
         dep(cases[321][0] / ".lake/packages/mathlib", url=str(upstream))
         d = dep(cases[322][0] / ".lake/packages/mathlib")
         git(d, "remote", "set-url", "--push", "origin", f"file://{upstream}")
+        d = dep(cases[326][0] / ".lake/packages/mathlib", url="mirrors@local/dep:v1.git")
+        git(self.root, "init", "-q", "--bare", str(d / "mirrors@local/dep:v1.git"))
+        (d / ".git/info/exclude").write_text("mirrors@local/\n")
+        data.append(d / "mirrors@local/dep:v1.git/HEAD")
+        d = dep(cases[327][0] / ".lake/packages/mathlib")
+        git(self.root, "clone", "-q", str(upstream), str(self.root / "elsewhere"))
+        git(d, "config", "core.worktree", str(self.root / "elsewhere"))
+        (d / "lib.lean").write_text("edited, only copy")
+        (d / "notes.txt").write_text("only copy")
+        data += [d / "notes.txt", d / "lib.lean"]
         d = dep(cases[323][0] / ".lake/packages/mathlib")
         git(d, "tag", "kept-by-tag")
         git(d, "remote", "remove", "origin")
