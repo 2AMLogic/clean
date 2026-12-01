@@ -493,18 +493,21 @@ version only when all of these hold:
 - Every Loom config that exists could be read: `~/.loom/config.json`,
   `~/.loom/fleet.json`, `~/.config/loom/config.json`, the Loom defaults file,
   and the Loom configs of every workspace project. One unreadable config keeps
-  every version.
+  every version. Only a path with nothing at it counts as absent; a dangling
+  symlink, a directory or any other non-file there counts as unreadable.
 - It is not referenced (by its full directory name in a config, a
   `<tool>_version` setting, a `LOOM_*_BIN` / `LOOM_*_VERSION` variable, or the
   tool's binary on `PATH`), and another version of the same tool is. When no
-  version of a tool is referenced, all of them are kept.
+  version of a tool is referenced, all of them are kept. A referenced symlink
+  such as `tool-1.2 -> tool-1.2.5` protects its target.
 - Its version is lower than every referenced version, comparing each
   numeric component (`1.10` is higher than `1.9`). A higher version may be a
   staged upgrade and is kept, as is any version whose order is unclear.
 - It is not the rollback copy, the highest version below the referenced one.
   `--aggressive` removes the rollback copy too.
 - Nothing inside changed in the last 30 days, and no process has a file open
-  in it or names it on its command line. These checks and the directory's
+  in it or names it on its command line, under either its `~/.loom` path or
+  its resolved real path. These checks and the directory's
   identity are repeated immediately before deletion.
 
 Removal deletes the install itself (`node_modules/`, `package.json` and the

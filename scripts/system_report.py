@@ -131,19 +131,45 @@ def references(home, projects, strict=False):
     parts = []
     for p in configs:
         if strict:
-            try:
-                p.stat()  # is_file() hides permission errors on newer Pythons
-            except (FileNotFoundError, NotADirectoryError):
-                continue
+            text = read_config_strict(p)
+            if text is not None:
+                parts.append(text)
+            continue
         if p.is_file():
             try:
                 parts.append(p.read_text(errors="replace"))
             except OSError:
-                if strict:
-                    raise
+                pass
     parts.extend(f"{key}={value}" for key, value in os.environ.items()
                  if key.startswith("LOOM_") and key.endswith(("_BIN", "_VERSION")))
     return "\n".join(parts)
+
+
+def read_config_strict(path):
+    """Return the text of a config, or None only when it has no directory
+    entry at all. Anything else that cannot be read as a UTF-8 regular file (a
+    dangling symlink, a directory, a FIFO, socket or device, an unreadable
+    parent, a read error or undecodable content) raises OSError."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path}: not a regular file")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    try:
+        return b"".join(chunks).decode()
+    except UnicodeDecodeError as exc:
+        raise OSError(f"{path}: not UTF-8 ({exc.reason})") from None
 
 
 def runtime_referenced(directory, configs):
@@ -151,12 +177,14 @@ def runtime_referenced(directory, configs):
     binary = shutil.which(tool)
     if binary and directory in Path(binary).resolve().parents:
         return True
-    # Require a full version to avoid opencode-1.2 matching opencode-1.20.
-    if re.search(r"(?<![\w.-])" + re.escape(directory.name) + r"(?![\w.-])", configs):
+    # Require a full version to avoid opencode-1.2 matching opencode-1.20,
+    # and a whole name or key so that opencode-* or opencode_version never
+    # counts for code. LOOM_<TOOL>_VERSION is the one prefixed key form.
+    if re.search(r"(?<![\w.+-])" + re.escape(directory.name) + r"(?![\w.+-])", configs):
         return True
-    return bool(re.search(r'(?i)["\']?' + re.escape(tool) +
+    return bool(re.search(r'(?i)["\']?(?:(?<![\w.+-])|(?<=LOOM_))' + re.escape(tool) +
                           r'[_-]?version["\']?\s*[:=]\s*["\']?' +
-                          re.escape(version) + r'(?![\w.-])', configs))
+                          re.escape(version) + r'(?![\w.+-])', configs))
 
 
 # Versioned tool installs: roots holding <tool>-<version> directories, the
@@ -262,7 +290,12 @@ def install_inspect(path, device, busy, now):
         return f"activity in the last {INSTALL_IDLE_DAYS} days", [], size, kept_size
     if busy:
         try:
-            reason = busy(path)
+            # lsof reports real paths and a command line may name either
+            # spelling, so check the path as given and fully resolved.
+            for spelling in dict.fromkeys((Path(path), Path(os.path.realpath(path)))):
+                reason = busy(spelling)
+                if reason:
+                    break
         except OSError as exc:
             reason = f"process inspection unavailable: {exc}"
     return reason, removed, size, kept_size
@@ -295,6 +328,16 @@ def plan_versioned_installs(home, projects, aggressive, busy=None, now=None):
                         for child in children)
             continue
         resolved = root.resolve()
+        # A referenced version-shaped symlink (tool-1.2 -> tool-1.2.5) protects
+        # its target in this root; it counts as a reference to the target only
+        # when both name the same tool.
+        aliases = {}
+        for child in children:
+            if child.is_symlink() and install_name(child.name) and \
+                    runtime_referenced(resolved / child.name, configs):
+                target = Path(os.path.realpath(child))
+                if target.parent == resolved:
+                    aliases.setdefault(target.name, child.name)
         tools = defaultdict(list)
         for child in children:
             try:
@@ -311,8 +354,10 @@ def plan_versioned_installs(home, projects, aggressive, busy=None, now=None):
                 reason = "mounted filesystem"
             elif not parsed:
                 reason = "name is not <tool>-<version>"
+            elif child.name in aliases and install_name(aliases[child.name])[0] != parsed[0]:
+                reason = f"referenced through {aliases[child.name]}"
             else:
-                referenced = runtime_referenced(resolved / child.name, configs)
+                referenced = runtime_referenced(resolved / child.name, configs) or child.name in aliases
                 tools[parsed[0]].append((child, identity, parsed[1], referenced))
                 continue
             plan.append((child, identity, "kept", reason, 0))
