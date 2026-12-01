@@ -1103,8 +1103,9 @@ discover_runtime_projects() {
 import os, sys
 # A link target may spell its project differently from the selected path
 # (another case, or through /System/Volumes/Data), so compare the directories
-# themselves (device and inode) and report the project under its selected
-# spelling, which is what the caller matches. Same text still counts.
+# themselves (device and inode) and report each project under every spelling
+# it was selected by, which is what the caller matches. Same text still
+# counts, and every containing project is reported, not only the innermost.
 names = set(sys.argv[2:])
 projects, seen = {}, {}
 for name in sys.argv[2:]:
@@ -1112,26 +1113,22 @@ for name in sys.argv[2:]:
         st = os.stat(name)
     except OSError:
         continue
-    projects.setdefault((st.st_dev, st.st_ino), name)
-def project(path):
-    if path in names:
-        return path
+    projects.setdefault((st.st_dev, st.st_ino), []).append(name)
+def matches(path):
     if path not in seen:
         try:
             st = os.stat(path)
-            seen[path] = projects.get((st.st_dev, st.st_ino))
+            seen[path] = projects.get((st.st_dev, st.st_ino), [])
         except OSError:
-            seen[path] = None
-    return seen[path]
+            seen[path] = []
+    return seen[path] if path not in names else [path] + seen[path]
 with os.scandir(sys.argv[1]) as entries:
     for link in entries:
         if link.is_symlink():
             parent = os.path.realpath(link.path)
             while parent != "/":
-                found = project(parent)
-                if found:
+                for found in matches(parent):
                     print("linked\t" + found)
-                    break
                 parent = os.path.dirname(parent)
 PYLINKS
 )"$'\n'

@@ -71,6 +71,17 @@ if [ "/System/Volumes/Data$R/firmcli" -ef "$R/firmcli" ]; then
     firm_link=true
     ln -s "/System/Volumes/Data$R/firmcli/dist/cli.js" "$HOME/.local/bin/firmcli"
 fi
+# Nested projects, and one directory selected twice, each under two spellings.
+SPELLED="$(dirname "$R")/$(basename "$R" | tr '[:lower:]' '[:upper:]')"
+mkdir -p "$PROJECT_DIR/mono/packages/tool/bin" "$PROJECT_DIR/dup/bin"
+: > "$PROJECT_DIR/mono/packages/tool/bin/cli.js"
+: > "$PROJECT_DIR/dup/bin/cli.js"
+spelled_twice=false
+if [ "$SPELLED" != "$R" ] && [ "$SPELLED" -ef "$R" ]; then
+    spelled_twice=true
+    ln -s "$R/mono/packages/tool/bin/cli.js" "$HOME/.local/bin/monotool"
+    ln -s "$R/DUP/bin/cli.js" "$HOME/.local/bin/dupcli"
+fi
 # A link whose target file is gone still names its project.
 ln -s "$PROJECT_DIR/danglecli/dist/missing.js" "$HOME/.local/bin/danglecli"
 mkdir -p "$PROJECT_DIR/keeper/.loom-local"
@@ -116,6 +127,21 @@ expect "no python3: .mcp.json still scanned"        "$(why squad)"      mcp
 expect "no python3: ~/.claude.json skipped"         "$(why loomish)"    -
 expect "no python3: Codex still scanned"            "$(why codexsrv)"   mcp
 unset -f python3
+
+# Every selected project that contains a link target is protected, under each
+# spelling it was selected by: the artifact passes visit each spelling.
+if [ "$spelled_twice" = true ]; then
+    RUNTIME_PROJECTS=""
+    PROJECTS=("$R/mono" "$SPELLED/mono/packages/tool" "$R/dup" "$SPELLED/dup")
+    discover_runtime_projects
+    reason() { runtime_project_reason "$1" || echo "-"; }
+    expect "nested projects, two spellings: outer"  "$(reason "$R/mono")" linked
+    expect "nested projects, two spellings: inner"  "$(reason "$SPELLED/mono/packages/tool")" linked
+    expect "one directory, two spellings: first"    "$(reason "$R/dup")" linked
+    expect "one directory, two spellings: second"   "$(reason "$SPELLED/dup")" linked
+else
+    echo "skip  projects selected under two spellings: case-sensitive filesystem"
+fi
 
 # Under set -e, as in cleanup.sh, detection must never abort the run.
 survives() { (set -e; "$@"; discover_runtime_projects; echo survived) 2>/dev/null | tail -1; }
