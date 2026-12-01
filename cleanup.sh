@@ -1160,6 +1160,32 @@ tag_lines() {
     return 0
 }
 
+# Follow the symlink chain starting at path $1 (already absolute) and leave the
+# last path in LINK_PATH, without a subshell per link. Relative targets resolve
+# against the directory holding the link; a dangling target is kept as is, and
+# the hop count is bounded so a link cycle ends.
+follow_link_path() {
+    local next hops=0
+    LINK_PATH="$1"
+    while [ -L "$LINK_PATH" ] && [ "$hops" -lt 40 ]; do
+        next="$(readlink "$LINK_PATH" 2>/dev/null)" || break
+        case "$next" in
+            (/*) LINK_PATH="$next" ;;
+            (*) LINK_PATH="${LINK_PATH%/*}/$next" ;;
+        esac
+        hops=$((hops + 1))
+    done
+    return 0
+}
+
+# Record selected project $1 as a runtime project for reason $2 (first reason
+# wins).
+note_runtime_project() {
+    case $'\n'"$RUNTIME_PROJECTS" in *$'\n'"$1"$'\t'*) return 0 ;; esac
+    RUNTIME_PROJECTS+="$1"$'\t'"$2"$'\n'
+    return 0
+}
+
 discover_runtime_projects() {
     [ "${#PROJECTS[@]}" -gt 0 ] || return 0
     local have_py=false
@@ -1256,8 +1282,14 @@ with os.scandir(sys.argv[1]) as entries:
 PYLINKS
 )"$'\n'
         else
+            # Relative targets resolve against the link's directory, and a chain
+            # of links is followed to its end; the candidate loop below then
+            # compares directories by identity, so spelling does not matter.
             while IFS=$'\t' read -r link target; do
-                case "$target" in /*) candidates+="linked"$'\t'"$target"$'\n' ;; esac
+                [ -n "$target" ] || continue
+                case "$target" in /*) ;; *) target="${link%/*}/$target" ;; esac
+                follow_link_path "$target"
+                candidates+="linked"$'\t'"$LINK_PATH"$'\n'
             done < <(find "$bindir" -maxdepth 1 -type l -exec stat -f '%N%t%Y' {} + 2>/dev/null)
         fi
     done
@@ -1283,15 +1315,34 @@ PYLINKS
         esac
     done
     [ "$nocase" = true ] || shopt -u nocasematch
-    local why path
+    # A candidate may spell its project differently from the selected path
+    # (another case, or through /System/Volumes/Data). Same text counts first;
+    # then each existing ancestor of the candidate is compared with every
+    # selected project by device and inode ([ -ef ]), so every selected
+    # spelling and every containing project is reported. Ancestors already
+    # examined are skipped: their matches are recorded already.
+    local why path dir examined=$'\n'
     while IFS=$'\t' read -r why path; do
         [ -n "$path" ] || continue
         for proj in "${PROJECTS[@]}"; do
-            case "$path" in "$proj"|"$proj"/*) ;; *) continue ;; esac
-            case $'\n'"$RUNTIME_PROJECTS" in *$'\n'"$proj"$'\t'*) continue ;; esac
-            RUNTIME_PROJECTS+="$proj"$'\t'"$why"$'\n'
+            case "$path" in "$proj"|"$proj"/*) note_runtime_project "$proj" "$why" ;; esac
+        done
+        case "$path" in /*) ;; *) continue ;; esac
+        dir="$path"
+        while :; do
+            case "$examined" in *$'\n'"$dir"$'\n'*) break ;; esac
+            examined+="$dir"$'\n'
+            if [ -d "$dir" ]; then
+                for proj in "${PROJECTS[@]}"; do
+                    if [ "$dir" -ef "$proj" ]; then note_runtime_project "$proj" "$why"; fi
+                done
+            fi
+            [ "$dir" != / ] || break
+            dir="${dir%/*}"
+            [ -n "$dir" ] || dir=/
         done
     done <<< "$candidates"
+    return 0
 }
 
 runtime_project_reason() {
