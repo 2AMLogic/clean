@@ -355,6 +355,104 @@ class ConfigTests(unittest.TestCase):
         (self.home / "src").mkdir()
         self.assertEqual(dirs(self.load("")), [("default", f"{self.home}/Projects")])
 
+    def env_fails(self, value, message, **env):
+        env = dict(self.env, CLEAN_PROJECT_DIR=value, **env)
+        for command in ("load", "show", "check"):
+            with self.subTest(value=value, command=command):
+                status, out, err = self.run_main(command, env=env)
+                self.assertEqual(status, 2, f"{value!r} was accepted")
+                self.assertEqual(out, "")
+                self.assertIn(f"clean: CLEAN_PROJECT_DIR {value!r} ", err)
+                self.assertIn(message, err)
+
+    def test_clean_project_dir_is_held_to_the_deny_set(self):
+        """No config file is involved: the environment variable alone is refused."""
+        (self.home / "Library").mkdir()
+        afile = self.temp / "afile"
+        afile.write_text("")
+        link = self.temp / "link"
+        link.symlink_to(self.home)
+        self.env_fails(str(self.home), "is your home directory; refusing")
+        self.env_fails(f"{self.home}/", "is your home directory")
+        self.env_fails(str(link), "is your home directory")
+        self.env_fails(str(self.temp), "an ancestor of your home directory")
+        self.env_fails(f"{self.home}/Library", f"is {self.home}/Library")
+        self.env_fails("/", "the filesystem root")
+        self.env_fails(config.CHECKOUT, "clean's own checkout")
+        self.env_fails(str(self.temp / "nope"), "does not exist")
+        self.env_fails(str(afile), "is not a directory")
+        # An empty config file changes nothing.
+        self.env_fails(str(self.home), "is your home directory", CLEAN_CONFIG=self.write(""))
+        if self.case_insensitive(self.home):
+            self.env_fails(str(self.home).upper(), "is your home directory")
+            self.env_fails(f"{self.home}/library", f"is {self.home}/Library")
+        alias = "/System/Volumes/Data" + str(self.home)
+        if os.path.isdir(alias) and os.path.samefile(alias, self.home):
+            self.env_fails(alias, "is your home directory")
+
+    def test_clean_project_dir_is_emitted_in_canonical_form(self):
+        alias = self.temp / "alias"
+        alias.symlink_to(self.ws)
+        spellings = [str(self.ws), str(alias), f"{self.ws}/", f"{self.ws}/./proj/.."]
+        if self.case_insensitive(self.ws):
+            spellings.append(str(self.ws).upper())
+        for spelling in spellings:
+            with self.subTest(spelling=spelling):
+                records = self.load(env={"CLEAN_PROJECT_DIR": spelling})
+                self.assertEqual(values(records, "WORKSPACE_DIR"), [("env", str(self.ws))])
+        # A relative path is taken against the current directory, as before.
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.temp)
+        records = self.load(env={"CLEAN_PROJECT_DIR": "work space"})
+        self.assertEqual(values(records, "WORKSPACE_DIR"), [("env", str(self.ws))])
+
+    def test_unused_clean_project_dir_is_not_validated(self):
+        records = self.load(env={"CLEAN_PROJECT_DIR": str(self.home), "CLEAN_PROJECTS": "x"})
+        self.assertEqual(values(records, "WORKSPACE_DIR"), [])
+        self.assertEqual(values(self.load(env={"CLEAN_PROJECT_DIR": ""}), "WORKSPACE_DIR"), [])
+
+    def test_projects_command(self):
+        for name in ("Library/Caches", "Documents/code/proj", ".ssh", "code/proj"):
+            (self.home / name).mkdir(parents=True)
+        link = self.temp / "link"
+        link.symlink_to(self.home / "Library")
+        home = str(self.home)
+        refused = [("/", "the filesystem root"), (home, "your home directory"),
+                   (home + "/", "your home directory"),
+                   (str(self.temp), "an ancestor of your home directory"),
+                   (os.path.dirname(str(self.temp)), "an ancestor of your home directory"),
+                   (home + "/Library", home + "/Library"), (str(link), home + "/Library"),
+                   (home + "/Documents", home + "/Documents"), (home + "/.ssh", home + "/.ssh"),
+                   (str(self.temp / "nope"),
+                    "a directory that cannot be examined (No such file or directory)")]
+        if self.case_insensitive(self.home):
+            refused += [(home.upper(), "your home directory"),
+                        (home + "/library", home + "/Library")]
+        alias = "/System/Volumes/Data" + home
+        if os.path.isdir(alias) and os.path.samefile(alias, home):
+            refused += [(alias, "your home directory"), (alias + "/Library", home + "/Library")]
+        good = [str(self.ws / "proj"), home + "/code/proj", home + "/Documents/code/proj",
+                home + "/Library/Caches"]
+        for path, why in refused:
+            with self.subTest(path=path):
+                status, out, err = self.run_main("projects", *good, path)
+                self.assertEqual((status, out), (2, ""))
+                self.assertEqual(err, f"clean: project {path!r} is {why}; refusing to clean it\n")
+        self.assertEqual(self.run_main("projects", *good), (0, "", ""))
+        self.assertEqual(self.run_main("projects"), (0, "", ""))
+
+    def test_projects_command_fails_safe_when_home_cannot_be_examined(self):
+        def stat(path, *args, **kwargs):
+            if str(path) == str(self.home):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_stat(path, *args, **kwargs)
+        real_stat = os.stat
+        with mock.patch.object(config.os, "stat", stat):
+            status, _, err = self.run_main("projects", str(self.ws / "proj"))
+        self.assertEqual(status, 2)
+        self.assertIn("not verifiably safe", err)
+
     def test_keep_projects_replace_not_merge(self):
         text = '[workspace]\nkeep_projects = ["a", "b"]\n'
         def keep(records):

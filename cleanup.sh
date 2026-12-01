@@ -253,6 +253,12 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+# --project and CLEAN_PROJECTS name projects directly. Refuse the home
+# directory, its ancestors and folders such as ~/Library, compared by identity
+# so that another spelling of one is caught; refuse too if the check cannot run.
+if [ "${#PROJECTS[@]}" -gt 0 ]; then
+    python3 -I -B "$SCRIPT_DIR/scripts/config.py" projects "${PROJECTS[@]}" || exit 2
+fi
 case "$PHASE" in
     --system-only) RUN_PROJECTS=false; RUN_WORKTREES=false ;;
     --projects-only) RUN_SYSTEM=false; RUN_WORKTREES=false ;;
@@ -260,7 +266,8 @@ case "$PHASE" in
 esac
 
 # Optional config file. Without one (and without --config / CLEAN_CONFIG) the
-# loader never runs and the environment/defaults above apply unchanged.
+# loader runs only to validate a CLEAN_PROJECT_DIR that selects the workspace;
+# otherwise the environment/defaults above apply unchanged.
 # scripts/config.py resolves flag > env > file > default and validates the
 # file; any error aborts here, before anything is cleaned.
 PROJECT_DIRS=()
@@ -269,7 +276,8 @@ KEEP_PROJECTS=${CLEAN_KEEP_PROJECTS:-}
 KEEP_REASON=CLEAN_KEEP_PROJECTS
 if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
     || [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ] \
-    || [ -L "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ]; then
+    || [ -L "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ] \
+    || { [ -n "${CLEAN_PROJECT_DIR:-}" ] && [ "$EXPLICIT_PROJECTS" = false ]; }; then
     cfg=$(python3 -I -B "$SCRIPT_DIR/scripts/config.py" load ${CONFIG_FLAG:+--config "$CONFIG_FLAG"}) || exit 2
     PROJECT_DIRS=()
     KEEP_PROJECTS=""

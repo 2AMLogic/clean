@@ -1,12 +1,14 @@
 """Read clean's optional config file and resolve every setting it covers.
 
 Usage: config.py load|show|check [--config FILE]
+       config.py projects DIR...
 
 Precedence per key: flag > environment > config file > built-in default.
 An empty environment variable counts as unset. `load` prints one record per
 line, KEY<TAB>SOURCE<TAB>VALUE, for cleanup.sh; list keys repeat the line once
 per element. Values never contain control characters, so lines are safe to
-split on tab. `show` prints a human-readable table; `check` only validates.
+split on tab. `show` prints a human-readable table; `check` only validates. `projects`
+checks the directories named by --project or CLEAN_PROJECTS and prints nothing.
 Every error is printed as "clean: <file>: <message>" and exits with status 2,
 before cleanup.sh has touched anything.
 """
@@ -264,6 +266,66 @@ def physical(path):
     return os.fsdecode(buf.split(b"\0", 1)[0])
 
 
+def workspace_root(path, label, expanded, home, rules):
+    """Validate one workspace root; return (canonical path, os.stat of it)."""
+    if not os.path.lexists(expanded):
+        fail(path, f"{label} does not exist")
+    if not os.path.isdir(expanded):
+        fail(path, f"{label} is not a directory")
+    if not os.access(expanded, os.R_OK | os.X_OK):
+        fail(path, f"{label} is not readable")
+    try:
+        real = physical(expanded)
+        st = os.stat(expanded)
+        same = os.path.samestat(os.stat(real), st)
+    except OSError as err:
+        fail(path, f"{label} cannot be examined "
+                   f"({err.strerror or err}); refusing to treat its children as projects")
+    if not same or not os.path.isabs(real):
+        fail(path, f"{label} has no stable canonical path; refusing to "
+                   "treat its children as projects")
+    if CONTROL.search(real):
+        fail(path, f"{label} resolves to {real!r}, which contains a "
+                   "control character")
+    why = dangerous(real, home, rules)
+    if why:
+        fail(path, f"{label} is {why}; refusing to treat its "
+                   "children as projects")
+    return real, st
+
+
+def env_workspace_dir(environ):
+    """CLEAN_PROJECT_DIR, held to the same rules as a workspace.dirs entry.
+
+    The shell has already expanded ~ and variables; a relative path is taken
+    against the current directory, as cleanup.sh always did."""
+    value = environ["CLEAN_PROJECT_DIR"]
+    home = home_dir(environ)
+    real, _ = workspace_root(None, f"CLEAN_PROJECT_DIR {value!r}", os.path.abspath(value),
+                             home, deny_rules(home))
+    return real
+
+
+def project_rules(home):
+    """The deny set for a directory named as one project (--project, CLEAN_PROJECTS).
+
+    Narrower than deny_rules: a project may live anywhere except at the
+    filesystem root, the home directory, an ancestor of it, or a folder such
+    as ~/Library, whose contents are not build artifacts."""
+    denied = [("/", "the filesystem root"), (home, "your home directory")]
+    denied += [(os.path.join(home, name), os.path.join(home, name)) for name in HOME_DENIED]
+    return {"denied": denied, "below": [], "mounts": False}
+
+
+def check_projects(paths, environ):
+    home = home_dir(environ)
+    rules = project_rules(home)
+    for entry in paths:
+        why = dangerous(entry, home, rules)
+        if why:
+            fail(None, f"project {entry!r} is {why}; refusing to clean it")
+
+
 def workspace_dirs(path, value, environ):
     name = "workspace.dirs"
     string_list(path, name, value)
@@ -281,30 +343,8 @@ def workspace_dirs(path, value, environ):
             fail(path, f"{name} entry {entry!r} must be absolute or start with ~/")
         else:
             expanded = entry
-        expanded = os.path.normpath(expanded)
-        if not os.path.lexists(expanded):
-            fail(path, f"{name} entry {entry!r} does not exist")
-        if not os.path.isdir(expanded):
-            fail(path, f"{name} entry {entry!r} is not a directory")
-        if not os.access(expanded, os.R_OK | os.X_OK):
-            fail(path, f"{name} entry {entry!r} is not readable")
-        try:
-            real = physical(expanded)
-            st = os.stat(expanded)
-            same = os.path.samestat(os.stat(real), st)
-        except OSError as err:
-            fail(path, f"{name} entry {entry!r} cannot be examined "
-                       f"({err.strerror or err}); refusing to treat its children as projects")
-        if not same or not os.path.isabs(real):
-            fail(path, f"{name} entry {entry!r} has no stable canonical path; refusing to "
-                       "treat its children as projects")
-        if CONTROL.search(real):
-            fail(path, f"{name} entry {entry!r} resolves to {real!r}, which contains a "
-                       "control character")
-        why = dangerous(real, home, rules)
-        if why:
-            fail(path, f"{name} entry {entry!r} is {why}; refusing to treat its "
-                       "children as projects")
+        real, st = workspace_root(path, f"{name} entry {entry!r}", os.path.normpath(expanded),
+                                  home, rules)
         # Emit the canonical path that was validated, once per directory.
         if (st.st_dev, st.st_ino) not in seen:
             seen.add((st.st_dev, st.st_ino))
@@ -348,7 +388,7 @@ def resolve(environ, flag=None):
     if "CLEAN_PROJECTS" in environ:
         settings["workspace.dirs"] = ("env", [], "unused: CLEAN_PROJECTS selects the projects")
     elif env_value(environ, "CLEAN_PROJECT_DIR"):
-        settings["workspace.dirs"] = ("env", [environ["CLEAN_PROJECT_DIR"]], "CLEAN_PROJECT_DIR")
+        settings["workspace.dirs"] = ("env", [env_workspace_dir(environ)], "CLEAN_PROJECT_DIR")
     elif file_dirs is not None:
         settings["workspace.dirs"] = ("file", file_dirs, None)
     else:
@@ -407,7 +447,14 @@ def show_lines(path, origin, settings):
 
 
 def main(argv, environ):
-    usage = "usage: config.py load|show|check [--config FILE]"
+    usage = "usage: config.py load|show|check [--config FILE] | projects DIR..."
+    if argv and argv[0] == "projects":
+        try:
+            check_projects(argv[1:], environ)
+        except ConfigError as err:
+            print(err, file=sys.stderr)
+            return 2
+        return 0
     if not argv or argv[0] not in ("load", "show", "check"):
         print(usage, file=sys.stderr)
         return 2
