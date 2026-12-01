@@ -536,6 +536,44 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_main(*argv)[0], 2)
 
+    def test_auto_detected_workspace_is_held_to_the_deny_set(self):
+        """A refused first candidate is an error; the next one is not tried."""
+        (self.home / "GitHub").symlink_to(self.home)
+        (self.home / "Projects").mkdir()
+        for command in ("load", "show", "check"):
+            with self.subTest(command=command):
+                status, out, err = self.run_main(command)
+                self.assertEqual(status, 2, out)
+                self.assertEqual(out, "")
+                self.assertEqual(err, f"clean: auto-detected workspace '{self.home}/GitHub' is "
+                                      "your home directory; refusing to treat its children "
+                                      "as projects\n")
+        (self.home / "GitHub").unlink()
+        (self.home / "GitHub").symlink_to(self.home / "Library")
+        (self.home / "Library").mkdir()
+        status, _, err = self.run_main("load")
+        self.assertEqual(status, 2)
+        self.assertIn(f"is {self.home}/Library; refusing", err)
+
+    def test_auto_detected_workspace_is_emitted_in_canonical_form(self):
+        (self.home / "Projects").symlink_to(self.ws)
+        self.assertEqual(values(self.load(), "WORKSPACE_DIR"), [("default", str(self.ws))])
+        self.assertEqual(values(self.load(env={"CLEAN_PROJECT_DIR": ""}), "WORKSPACE_DIR"),
+                         [("default", str(self.ws))])
+        # Not consulted when something else selects the workspace.
+        (self.home / "Projects").unlink()
+        (self.home / "GitHub").symlink_to(self.home)
+        self.assertEqual(values(self.load(env={"CLEAN_PROJECT_DIR": str(self.ws)}),
+                                "WORKSPACE_DIR"), [("env", str(self.ws))])
+        self.assertEqual(values(self.load(env={"CLEAN_PROJECTS": str(self.ws)}),
+                                "WORKSPACE_DIR"), [])
+
+    def test_unexpected_error_is_one_line(self):
+        with mock.patch.object(config, "resolve", side_effect=RuntimeError("boom")):
+            status, out, err = self.run_main("load")
+        self.assertEqual((status, out), (2, ""))
+        self.assertEqual(err, "clean: internal error in config.py: RuntimeError: boom\n")
+
 
 class ScheduleTests(unittest.TestCase):
     def setUp(self):
@@ -583,6 +621,47 @@ class ScheduleTests(unittest.TestCase):
         self.assertIn(f"{cfg}: unknown key 'thresholds.venv_day'", str(caught.exception))
         launchctl.assert_not_called()
         self.assertFalse(plist.exists())
+
+    def install(self, **environ):
+        """install() with launchctl stubbed, a fixture HOME and no other environment."""
+        home = self.temp / "home"
+        home.mkdir(exist_ok=True)
+        plist = home / "job.plist"
+        with mock.patch.dict(os.environ, {"HOME": str(home), "PATH": "/usr/bin:/bin",
+                                          **environ}, clear=True), \
+                mock.patch.object(schedule, "launchctl") as launchctl, \
+                mock.patch.object(schedule, "disk_floor"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            schedule.install(plist, home / "logs/clean.log", "gui/0", 24)
+        return launchctl, plist
+
+    def test_install_rejects_a_refused_clean_projects_entry(self):
+        home = self.temp / "home"
+        (home / "Library").mkdir(parents=True)
+        (self.temp / "proj").mkdir()
+        for value, message in ((str(home), "is your home directory"),
+                               (f"{self.temp}/proj:{home}/Library", f"is {home}/Library"),
+                               ("/", "the filesystem root"),
+                               (f"{self.temp}/proj:", "CLEAN_PROJECTS contains an empty path"),
+                               (str(self.temp / "nope"), "cannot be examined")):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as caught:
+                    self.install(CLEAN_PROJECTS=value)
+                self.assertIn(message, str(caught.exception))
+                self.assertFalse((home / "job.plist").exists())
+                self.assertFalse((home / "logs").exists())
+        launchctl, plist = self.install(CLEAN_PROJECTS=str(self.temp / "proj"))
+        self.assertTrue(plist.exists())
+        self.assertIn(mock.call("bootstrap", "gui/0", str(plist)), launchctl.call_args_list)
+
+    def test_install_rejects_a_refused_auto_detected_workspace(self):
+        home = self.temp / "home"
+        home.mkdir()
+        (home / "GitHub").symlink_to(home)
+        with self.assertRaises(ValueError) as caught:
+            self.install()
+        self.assertIn("auto-detected workspace", str(caught.exception))
+        self.assertFalse((home / "job.plist").exists())
 
 
 if __name__ == "__main__":
