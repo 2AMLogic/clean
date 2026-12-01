@@ -1545,6 +1545,9 @@ sweep_mode=clean
 [ "$CHECK_MODE" = false ] || sweep_mode=check
 sweep_args=(--mode "$sweep_mode")
 [ "$AGGRESSIVE_MODE" = false ] || sweep_args+=(--aggressive)
+# Versioned tool installs: workspace Loom configs join the reference scan; scoped runs skip the step.
+[ "$EXPLICIT_PROJECTS" = false ] || sweep_args+=(--scoped)
+for project in ${PROJECTS[@]+"${PROJECTS[@]}"}; do sweep_args+=(--project "$project"); done
 python3 -B "$SCRIPT_DIR/scripts/system_sweep.py" "${sweep_args[@]}" || step_failed "system caches" "cache or scratch pass failed"
 echo ""
 
