@@ -1545,6 +1545,8 @@ sweep_mode=clean
 [ "$CHECK_MODE" = false ] || sweep_mode=check
 sweep_args=(--mode "$sweep_mode")
 [ "$AGGRESSIVE_MODE" = false ] || sweep_args+=(--aggressive)
+# The toolchain step needs every workspace project; scoped runs pass none.
+[ "$EXPLICIT_PROJECTS" = true ] || sweep_args+=(-- ${PROJECTS[@]+"${PROJECTS[@]}"})
 python3 -B "$SCRIPT_DIR/scripts/system_sweep.py" "${sweep_args[@]}" || step_failed "system caches" "cache or scratch pass failed"
 echo ""
 

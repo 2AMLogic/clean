@@ -253,5 +253,276 @@ class SweepTests(unittest.TestCase):
             self.assertTrue(unrelated.exists())
 
 
+class ToolchainTests(unittest.TestCase):
+    """Stub elan, rustup and git log their arguments and act only on the
+    fixture homes named by ELAN_HOME and RUSTUP_HOME."""
+    HOST = "aarch64-apple-darwin"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name).resolve()
+        self.elan = self.temp / "elan"
+        self.rustup = self.temp / "rustup"
+        self.log = self.temp / "log"
+        self.log.touch()
+        self.events = self.temp / "events"
+        bin_dir = self.temp / "bin"
+        bin_dir.mkdir()
+        stubs = {
+            "elan": 'case "$*" in\n'
+                    '"toolchain gc --json") printf %s "$GC_JSON"; exit "${GC_STATUS:-0}";;\n'
+                    '"toolchain uninstall "*) [ -z "$FAIL_UNINSTALL" ] || exit 1\n'
+                    '  rm -rf "$ELAN_HOME/toolchains/$(printf %s "$3" | sed "s#/#--#g; s#:#---#g")";;\n'
+                    'esac\n',
+            "rustup": 'case "$*" in\n'
+                      '"toolchain uninstall "*) [ -z "$FAIL_UNINSTALL" ] || exit 1; rm -rf "$RUSTUP_HOME/toolchains/$3";;\n'
+                      'esac\n',
+            "git": 'case "$*" in\n'
+                   '*"worktree list"*) [ -z "$GIT_FAIL" ] || exit 128\n'
+                   '  printf "worktree %s\\n" "$3"; [ -z "$EXTRA_WORKTREE" ] || printf "worktree %s\\n" "$EXTRA_WORKTREE";;\n'
+                   'esac\n',
+        }
+        for name, body in stubs.items():
+            stub = bin_dir / name
+            stub.write_text(f'#!/bin/sh\necho "{name} $* ELAN_HOME=$ELAN_HOME RUSTUP_HOME=$RUSTUP_HOME '
+                            f'RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN PWD=$PWD" >> "$LOG"\n' + body)
+            stub.chmod(0o755)
+        self.env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(self.temp / "home"),
+                    "ELAN_HOME": str(self.elan), "RUSTUP_HOME": str(self.rustup), "LOG": str(self.log),
+                    "CLEAN_EVENT_FILE": str(self.events), "GC_JSON": "", "RUSTUP_TOOLCHAIN": ""}
+        env = mock.patch.dict(os.environ, self.env)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("GC_STATUS", "FAIL_UNINSTALL", "GIT_FAIL", "EXTRA_WORKTREE", "ELAN_TOOLCHAIN"):
+            os.environ.pop(key, None)
+        cwd = os.getcwd()
+        os.chdir(self.temp)
+        self.addCleanup(os.chdir, cwd)
+        self.processes = mock.Mock()
+        self.processes.busy.return_value = ""
+        self.capture = io.StringIO()
+        output = contextlib.redirect_stdout(self.capture)
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+        self.project = self.temp / "workspace/app"
+        (self.project / ".git").mkdir(parents=True)
+
+    def toolchain(self, home, name, recent=False):
+        path = home / "toolchains" / name
+        (path / "bin").mkdir(parents=True)
+        (path / "bin/tool").write_bytes(b"x" * 8192)
+        if not recent:
+            for p in (path / "bin/tool", path / "bin", path):
+                os.utime(p, (1, 1))
+        return path
+
+    def rust(self, name, recent=False):
+        return self.toolchain(self.rustup, f"{name}-{self.HOST}", recent)
+
+    def settings(self, text='default_toolchain = "stable-aarch64-apple-darwin"\n'):
+        self.rustup.mkdir(exist_ok=True)
+        (self.rustup / "settings.toml").write_text(text)
+
+    def run_step(self, preview=False, aggressive=True, projects=None):
+        system_sweep.toolchains(preview, aggressive, [self.project] if projects is None else projects,
+                                self.processes)
+
+    def records(self):
+        if not self.events.exists():
+            return {}
+        fields = [os.fsdecode(f) for f in self.events.read_bytes().split(b"\0")[:-1]]
+        return {fields[i + 1]: (fields[i], fields[i + 2], int(fields[i + 3])) for i in range(0, len(fields), 4)}
+
+    def calls(self, word):
+        return [line for line in self.log.read_text().splitlines() if word in line]
+
+    def rust_matrix(self):
+        self.settings('default_toolchain = "stable-aarch64-apple-darwin"\n'
+                      '[overrides]\n"/elsewhere" = "1.80.0-aarch64-apple-darwin"\n')
+        (self.project / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.75"\n')
+        worktree = self.temp / "outside/feature"
+        worktree.mkdir(parents=True)
+        (worktree / "rust-toolchain").write_text("nightly-2026-06-09\n")
+        os.environ["EXTRA_WORKTREE"] = str(worktree)
+        os.environ["RUSTUP_TOOLCHAIN"] = "1.81.0"
+        target = self.temp / "sdk/rust"
+        target.mkdir(parents=True)
+        (self.rustup / "toolchains").mkdir(parents=True, exist_ok=True)
+        (self.rustup / "toolchains/solana").symlink_to(target)
+        expected = {
+            self.rust("stable"): "default",
+            self.rust("1.80.0"): "override for /elsewhere",
+            self.rust("1.81.0"): "RUSTUP_TOOLCHAIN",
+            self.rust("1.75.2"): f"pinned by {self.project / 'rust-toolchain.toml'}",
+            self.rust("nightly-2026-06-09"): f"pinned by {worktree / 'rust-toolchain'}",
+            self.rust("1.70.0", recent=True): "recently installed",
+            self.rustup / "toolchains/solana": "custom (linked or non-standard name)",
+            self.toolchain(self.rustup, "my-build"): "custom (linked or non-standard name)",
+        }
+        removable = [self.rust("nightly"), self.rust("1.60.0")]
+        return expected, removable
+
+    def test_rustup_keep_matrix_and_uninstall_arguments(self):
+        expected, removable = self.rust_matrix()
+        self.run_step(preview=False, aggressive=False)
+        records = self.records()
+        for path in removable:
+            self.assertEqual(records[str(path)][:2], ("kept", "needs --aggressive"))
+            self.assertGreater(records[str(path)][2], 0)
+        self.assertIn("reclaimable with --aggressive", self.capture.getvalue())
+        self.assertEqual(self.calls("uninstall"), [])
+        self.events.unlink()
+        self.run_step()
+        records = self.records()
+        for path, reason in expected.items():
+            self.assertEqual(records[str(path)][:2], ("kept", reason), path)
+            self.assertTrue(os.path.lexists(path))
+        for path in removable:
+            self.assertEqual(records[str(path)][0], "removed")
+            self.assertGreater(records[str(path)][2], 0)
+            self.assertFalse(path.exists())
+        uninstalls = self.calls("uninstall")
+        self.assertEqual(sorted(line.split()[3] for line in uninstalls),
+                         sorted(path.name for path in removable))
+        for line in uninstalls:
+            self.assertIn("RUSTUP_TOOLCHAIN= ", line)
+            self.assertIn("PWD=/", line)
+            self.assertIn(f"RUSTUP_HOME={self.rustup} ", line)
+        self.assertTrue((self.temp / "sdk/rust").is_dir())
+
+    def test_check_runs_no_command_against_real_homes(self):
+        _, removable = self.rust_matrix()
+        self.toolchain(self.elan, "leanprover--lean4---v4.5.0")
+        os.environ["GC_JSON"] = '{"unused_toolchains": ["leanprover/lean4:v4.5.0"]}'
+        self.run_step(preview=True)
+        records = self.records()
+        for path in removable + [self.elan / "toolchains/leanprover--lean4---v4.5.0"]:
+            self.assertEqual(records[str(path)][0], "would_remove")
+            self.assertTrue(path.exists())
+        self.assertEqual(self.calls("uninstall"), [])
+        self.assertEqual([line for line in self.log.read_text().splitlines() if line.startswith("rustup ")], [])
+        gc = self.calls("elan toolchain gc")
+        self.assertEqual(len(gc), 1)
+        self.assertNotIn(f"ELAN_HOME={self.elan} ", gc[0])
+        self.assertIn("reclaimable", self.capture.getvalue())
+
+    def test_channel_matching_table(self):
+        def keeps(spec, name):
+            return system_sweep.rust_matches(spec, self.rustup / "toolchains" / f"{name}-{self.HOST}")
+        for spec, name, kept in (
+                ("stable", "stable", True), ("stable", "beta", False), ("stable", "1.75.0", False),
+                ("1.75", "1.75.0", True), ("1.75", "1.75.3", True), ("1.75", "1.75", True),
+                ("1.75", "1.76.0", False), ("1.7", "1.75.0", False), ("1.75.0", "1.75.0", True),
+                ("1.75.0", "1.75.1", False), ("nightly", "nightly", True),
+                ("nightly", "nightly-2026-06-09", False), ("nightly-2026-06-09", "nightly-2026-06-09", True),
+                ("nightly-2026-06-09", "nightly", False), ("nightly-2026-06-09", "nightly-2026-06-10", False),
+                (f"stable-{self.HOST}", "stable", True), (f"nightly-2026-06-09-{self.HOST}", "nightly-2026-06-09", True)):
+            self.assertEqual(keeps(spec, name), kept, (spec, name))
+        forms = {"rust-toolchain.toml": '[toolchain]\nchannel = "1.75"\ncomponents = ["clippy"]\n',
+                 "rust-toolchain": "nightly-2026-06-09\n"}
+        for name, text in forms.items():
+            (self.temp / name).write_text(text)
+        self.assertEqual(system_sweep.rust_pin(self.temp / "rust-toolchain.toml"), "1.75")
+        self.assertEqual(system_sweep.rust_pin(self.temp / "rust-toolchain"), "nightly-2026-06-09")
+        (self.temp / "rust-toolchain").write_text('[toolchain]\nchannel = "beta"\n')
+        self.assertEqual(system_sweep.rust_pin(self.temp / "rust-toolchain"), "beta")
+
+    def test_pins_found_to_depth_four_skipping_build_trees(self):
+        for rel in ("a/b/c/rust-toolchain", "a/b/c/d/rust-toolchain", "target/x/rust-toolchain",
+                    "node_modules/rust-toolchain", "x/.git/rust-toolchain"):
+            (self.project / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.project / rel).write_text("stable\n")
+        files, unreadable = system_sweep.pin_files([self.project], system_sweep.RUST_PINS)
+        self.assertEqual(files, [self.project / "a/b/c/rust-toolchain"])
+        self.assertEqual(unreadable, [])
+
+    def test_malformed_pin_keeps_every_rustup_toolchain(self):
+        self.settings()
+        bad = self.project / "tools/rust-toolchain.toml"
+        bad.parent.mkdir()
+        bad.write_text('[toolchain\nchannel = "1.75"\n')
+        old = self.rust("1.60.0")
+        lean = self.toolchain(self.elan, "leanprover--lean4---v4.5.0")
+        os.environ["GC_JSON"] = '{"unused_toolchains": ["leanprover/lean4:v4.5.0"]}'
+        self.run_step()
+        records = self.records()
+        self.assertEqual(records[str(old)][:2], ("kept", f"keep set incomplete: {bad}"))
+        self.assertTrue(old.exists())
+        self.assertEqual(records[str(lean)][0], "removed")
+        self.assertEqual([line.split()[3] for line in self.calls("uninstall")], ["leanprover/lean4:v4.5.0"])
+
+    def test_unreadable_settings_and_failed_worktree_list_fail_closed(self):
+        old = self.rust("1.60.0")
+        self.run_step()
+        self.assertEqual(self.records()[str(old)][:2],
+                         ("kept", f"keep set incomplete: {self.rustup / 'settings.toml'}"))
+        self.events.unlink()
+        self.settings()
+        lean = self.toolchain(self.elan, "leanprover--lean4---v4.5.0")
+        os.environ["GC_JSON"] = '{"unused_toolchains": ["leanprover/lean4:v4.5.0"]}'
+        os.environ["GIT_FAIL"] = "1"
+        self.run_step()
+        records = self.records()
+        for path in (old, lean):
+            self.assertEqual(records[str(path)][:2],
+                             ("kept", f"keep set incomplete: git worktree list in {self.project}"))
+            self.assertTrue(path.exists())
+        self.assertEqual(self.calls("uninstall"), [])
+
+    def test_elan_candidates_minus_workspace_pins(self):
+        self.settings()
+        (self.project / "lean-toolchain").write_text("leanprover/lean4:v4.9.0\n")
+        pinned = self.toolchain(self.elan, "leanprover--lean4---v4.9.0")
+        unused = self.toolchain(self.elan, "leanprover--lean4---v4.5.0")
+        in_use = self.toolchain(self.elan, "leanprover--lean4---v4.20.0")
+        recent = self.toolchain(self.elan, "leanprover--lean4---v4.21.0", recent=True)
+        (self.elan / "toolchains/local").symlink_to(self.temp)
+        os.environ["GC_JSON"] = ('{"unused_toolchains": ["leanprover/lean4:v4.9.0", "leanprover/lean4:v4.5.0", '
+                                 '"leanprover/lean4:v4.21.0", "local"]}')
+        self.run_step()
+        records = self.records()
+        self.assertEqual(records[str(pinned)][:2], ("kept", f"pinned by {self.project / 'lean-toolchain'}"))
+        self.assertEqual(records[str(in_use)][:2], ("kept", "in use (elan toolchain gc)"))
+        self.assertEqual(records[str(recent)][:2], ("kept", "recently installed"))
+        self.assertEqual(records[str(self.elan / "toolchains/local")][:2], ("kept", "custom (linked toolchain)"))
+        self.assertEqual(records[str(unused)][0], "removed")
+        self.assertFalse(unused.exists())
+        self.assertEqual([line.split()[3] for line in self.calls("uninstall")], ["leanprover/lean4:v4.5.0"])
+        self.assertIn("PWD=/", self.calls("uninstall")[0])
+
+    def test_failed_mirror_query_keeps_every_elan_toolchain(self):
+        unused = self.toolchain(self.elan, "leanprover--lean4---v4.5.0")
+        os.environ["GC_JSON"] = "not json"
+        self.run_step()
+        self.assertEqual(self.records()[str(unused)][:2],
+                         ("kept", f"keep set incomplete: elan toolchain gc --json (mirror of {self.elan})"))
+        self.assertEqual(self.calls("uninstall"), [])
+
+    def test_failed_uninstall_is_reported_and_directory_untouched(self):
+        self.settings()
+        old = self.rust("1.60.0")
+        os.environ["FAIL_UNINSTALL"] = "1"
+        self.run_step()
+        self.assertEqual(self.records()[str(old)][0], "failed")
+        self.assertTrue((old / "bin/tool").exists())
+
+    def test_busy_toolchain_is_kept(self):
+        self.settings()
+        old = self.rust("1.60.0")
+        self.processes.busy.side_effect = lambda path: "open handles" if path == old else ""
+        self.run_step()
+        self.assertEqual(self.records()[str(old)][:2], ("kept", "open handles"))
+        self.assertEqual(self.calls("uninstall"), [])
+
+    def test_scoped_run_skips_with_one_line(self):
+        self.settings()
+        old = self.rust("1.60.0")
+        self.run_step(projects=[])
+        self.assertEqual(self.records(), {"toolchains": ("skipped", self.records()["toolchains"][1], 0)})
+        self.assertEqual(self.log.read_text(), "")
+        self.assertTrue(old.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -414,9 +414,10 @@ and paths, without printing process arguments.
 The summary lists allocated disk space, newest modification time, and counts
 of files older than 30 and 90 days in known tool homes, including Codex
 sessions and history databases, Claude projects, Loom vendored runtime state,
-Elan, Rustup and individual directories under `~/.local/state`. It offers
-toolchain review commands and flags vendored versions with no detected
-configuration or active executable reference. All these reports are read-only.
+Elan, Rustup and individual directories under `~/.local/state`. It points to
+the [toolchain step](#toolchains-elan-and-rustup) for unused toolchains and
+flags vendored versions with no detected configuration or active executable
+reference. All these reports are read-only.
 
 For Docker Desktop, the summary reads `DataFolder` from `settings-store.json`,
 shows allocated image sizes and the free space on that volume even when the
@@ -480,6 +481,54 @@ For sccache, it stops the cache server and reclaims recognized cache objects
 when they total at least 1 GiB, or at any size with `--aggressive`.
 `CLEAN_SCCACHE_MIN_MIB` sets the threshold in MiB. Preview mode reports sizes
 without stopping the server.
+
+## Toolchains (elan and rustup)
+
+The system phase lists every installed Lean (`elan`) and Rust (`rustup`)
+toolchain with the reason it is kept, or its size if it could go. Toolchains
+are removed **only with `--aggressive`**; a normal run reports them as
+`kept (needs --aggressive)` with their size, and `--check --aggressive` shows
+them as `would remove`. Removal always goes through the manager's own command,
+`elan toolchain uninstall <name>` or `rustup toolchain uninstall <name>` (run
+from `/`, with `RUSTUP_TOOLCHAIN` unset), one toolchain at a time; a toolchain
+directory is never deleted directly, and `~/.cargo`, `~/.elan/bin` and
+everything outside `toolchains/` are left alone. A toolchain is reported
+removed only if its directory is gone afterwards; a failed command is reported
+as failed and the step moves on. Preview runs no `elan` or `rustup` command
+against the real `ELAN_HOME` or `RUSTUP_HOME`.
+
+The step needs the whole workspace: every workspace project (including those
+on the keep list and runtime-protected ones) and every worktree `git worktree
+list` registers for them. Scoped runs (`--project`, `CLEAN_PROJECTS`) and runs
+without a workspace skip it with one line.
+
+- **elan:** candidates are the toolchains `elan toolchain gc --json` reports
+  unused, queried against a disposable copy of elan's metadata (never `gc` on
+  the real `ELAN_HOME`). A toolchain named by a `lean-toolchain` file in a
+  workspace project or worktree, in one of their parent directories or in a
+  parent of the current directory is kept even if elan has never run there.
+  A floating channel such as `stable` keeps every candidate.
+- **rustup:** kept are the default toolchain and every `[overrides]` entry in
+  `settings.toml`, `RUSTUP_TOOLCHAIN`, the toolchain a `rust-toolchain` /
+  `rust-toolchain.toml` in the current directory's parents selects (active),
+  and every channel in such a file in a workspace project or worktree (to
+  depth 4, skipping `.git`, `target` and `node_modules`, plus their parent
+  directories). Channels match by prefix: `1.75` keeps `1.75` and `1.75.*`,
+  `nightly-2026-06-09` keeps that date only, `nightly` the undated nightly.
+  A symlinked (linked) toolchain or one whose name is not
+  `<channel>[-<date>]-<host triple>` is kept, since rustup cannot download it
+  again.
+- **Both:** a toolchain installed or modified in the last 14 days, or one with
+  open handles, is kept.
+
+A keep set that cannot be computed completely keeps every toolchain of that
+manager, with the reason `keep set incomplete: <path>`: an unparseable pin
+file, an unreadable `settings.toml`, a directory that cannot be listed, a
+failed `elan` metadata query, or a failed `git worktree list`.
+
+The rustup keep set is a heuristic: a `cargo +nightly` in a script or CI file
+cannot be seen. A removed toolchain is downloaded again on first use, which
+costs time and fails offline; that is why removal needs `--aggressive`.
 
 ## Requirements
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- With `--aggressive`, unused Lean (elan) and Rust (rustup) toolchains are removed with `elan toolchain uninstall` / `rustup toolchain uninstall`. Toolchains that are the default, active, an override, `RUSTUP_TOOLCHAIN`, pinned by a `lean-toolchain` or `rust-toolchain(.toml)` in a workspace project or registered worktree, linked or custom, or installed in the last 14 days are kept, and an incomplete keep set keeps every toolchain of that manager. A normal run and `--check` list each toolchain with its reason or size. Scoped runs skip the step. (#30)
+
 ### Changed
 
 - Package-manager and toolchain locations are refused as workspaces: `/usr/local`, `~/.local`, and anything inside `/opt/homebrew`, `/usr/local/Cellar`, `/usr/local/Caskroom`, `/usr/local/Homebrew`, `/Library/Developer`, `~/.config`, `~/.cache`, `~/.local/share`, `~/.local/lib`, `~/.local/state`, `~/.cargo`, `~/.rustup` and `~/.elan`, or the trees that `CARGO_HOME`, `RUSTUP_HOME`, `ELAN_HOME`, `HOMEBREW_CELLAR` and `HOMEBREW_REPOSITORY` name. A config file that lists one of them now stops with exit status 2. Volume roots stay refused; use a subdirectory of the volume. (#43)
