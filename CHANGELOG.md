@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Package-manager and toolchain locations are refused as workspaces: `/usr/local`, `~/.local`, and anything inside `/opt/homebrew`, `/usr/local/Cellar`, `/usr/local/Caskroom`, `/usr/local/Homebrew`, `/Library/Developer`, `~/.config`, `~/.cache`, `~/.local/share`, `~/.local/lib`, `~/.local/state`, `~/.cargo`, `~/.rustup` and `~/.elan`, or the trees that `CARGO_HOME`, `RUSTUP_HOME`, `ELAN_HOME`, `HOMEBREW_CELLAR` and `HOMEBREW_REPOSITORY` name. A config file that lists one of them now stops with exit status 2. Volume roots stay refused; use a subdirectory of the volume. (#43)
+
+### Fixed
+
+- A workspace directory under a folder you cannot read is reported as "cannot be examined (Permission denied)" instead of "does not exist". (#43)
+
 ## [0.6.0] - 2026-11-30
 
 ### Added

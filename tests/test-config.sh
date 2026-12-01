@@ -399,5 +399,24 @@ mkdir -p "$F/swap/auto/Library/app"
 : > "$F/swap/auto/Library/app/old.pyc"; touch -t 200001010000 "$F/swap/auto/Library/app/old.pyc"
 swapped "auto-detected workspace" "$F/swap/auto" "$F/swap/auto/GitHub" "auto-detected workspace"
 
+# 13. Package-manager and toolchain trees are refused as workspaces, and an
+# entry under an unreadable parent is reported as such, not as missing.
+mkdir -p "$F/home/.cargo/registry" "$F/home/.local/src/proj" "$F/locked/inner"
+invalid tool_tree "[workspace]\ndirs = [\"~/.cargo/registry\"]\n" \
+    "is $F/home/.cargo or a folder inside it (a package-manager or toolchain tree); refusing"
+invalid tool_local "[workspace]\ndirs = [\"~/.local\"]\n" "is $F/home/.local; refusing"
+config tool_ok "[workspace]\ndirs = [\"~/.local/src\"]\n"
+out=$(run "CLEAN_CONFIG=$F/tool_ok.toml" -- --projects-only --check 2>&1); status=$?
+check "~/.local/src is still a usable workspace" '[ "$status" = 0 ]'
+chmod 0 "$F/locked"
+if [ -x "$F/locked" ]; then
+    ok "unreadable parent (skipped: running as root)"
+else
+    invalid locked_parent "[workspace]\ndirs = [\"$F/locked/inner\"]\n" \
+        "cannot be examined (Permission denied); refusing"
+    check "unreadable parent is not reported as missing" '[[ "$out" != *"does not exist"* ]]'
+fi
+chmod 755 "$F/locked"
+
 if [ "$FAILS" -gt 0 ]; then echo "$FAILS failure(s)"; exit 1; fi
 echo "all config tests passed"

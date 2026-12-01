@@ -279,10 +279,23 @@ tmp_clone_hours = 1
   your home directory or one of its ancestors, a volume root or mount point, a
   system directory (including `/System/Volumes/Data`, `/Users`, `/Users/Shared`
   and the per-user temporary folders under `/private/var/folders`), `~/Library`,
-  `~/Documents` and similar folders, or inside this checkout. These checks
-  compare the directories themselves, not their spelling, so a different case,
-  a symlink or a `/System/Volumes/Data/...` path is caught too; a path that
-  cannot be examined is refused. Each directory is scanned under its canonical
+  `~/Documents` and similar folders, or inside this checkout. Package-manager
+  and toolchain locations are refused too: `/usr/local` and `~/.local` (the
+  directory or an ancestor; `/usr/local/src` and `~/.local/src` stay usable),
+  and `/opt/homebrew`, `/usr/local/Cellar`, `/usr/local/Caskroom`,
+  `/usr/local/Homebrew`, `/Library/Developer`, `~/.config`, `~/.cache`,
+  `~/.local/share`, `~/.local/lib`, `~/.local/state`, `~/.cargo`, `~/.rustup`
+  and `~/.elan` (the directory, an ancestor, or anything inside it). When
+  `CARGO_HOME`, `RUSTUP_HOME`, `ELAN_HOME`, `HOMEBREW_CELLAR` or
+  `HOMEBREW_REPOSITORY` is set to an absolute path, that tree is refused the
+  same way; `HOMEBREW_PREFIX` is refused as the directory or an ancestor. These
+  checks compare the directories themselves, not their spelling, so a different
+  case, a symlink or a `/System/Volumes/Data/...` path is caught too; a path
+  that cannot be examined, including one under a folder you cannot read, is
+  refused with "cannot be examined". A volume root is always refused, even a
+  volume dedicated to code, and there is no setting to allow it: put the
+  projects one level down (`/Volumes/Code/src`) and list that directory.
+  Each directory is scanned under its canonical
   name, once. Just before its projects are listed, each directory is checked
   again; if it has since been replaced (by a symlink, for example), the run
   stops before anything is cleaned.
