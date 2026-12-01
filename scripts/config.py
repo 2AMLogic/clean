@@ -6,7 +6,8 @@ Usage: config.py load|show|check [--config FILE]
 Precedence per key: flag > environment > config file > built-in default.
 An empty environment variable counts as unset. `load` prints one record per
 line, KEY<TAB>SOURCE<TAB>VALUE, for cleanup.sh; list keys repeat the line once
-per element. Values never contain control characters, so lines are safe to
+per element; the cache and scratch sweep's settings appear only when the file
+sets them. Values never contain control characters, so lines are safe to
 split on tab. `show` prints a human-readable table; `check` only validates. `projects`
 checks the directories named by --project or CLEAN_PROJECTS and prints nothing.
 Every error is printed as "clean: <file>: <message>" and exits with status 2,
@@ -30,9 +31,24 @@ THRESHOLDS = (
     ("lake_days", "CLEAN_LAKE_AGE_DAYS", 7, "LAKE_AGE_DAYS"),
     ("tmp_clone_hours", "CLEAN_TMP_AGE_HOURS", 1, "TMP_AGE_HOURS"),
 )
+# Settings of the cache and scratch sweep (scripts/system_sweep.py and
+# scratch.py), which read only their environment variables. A value from the
+# file is exported by cleanup.sh as that variable; an environment value or a
+# default is left alone, so the helpers see exactly what they saw before.
+SWEEP_LIMITS = (
+    # (table, key, environment variable, default, output name)
+    ("scratch", "tmp_days", "CLEAN_TMP_AGE_DAYS", 7, "SCRATCH_TMP_DAYS"),
+    ("scratch", "session_days", "CLEAN_SESSION_AGE_DAYS", 3, "SCRATCH_SESSION_DAYS"),
+    ("scratch", "scratch_days", "CLEAN_SCRATCH_AGE_DAYS", 7, "SCRATCH_SCRATCH_DAYS"),
+    ("scratch", "npx_days", "CLEAN_NPX_AGE_DAYS", 7, "SCRATCH_NPX_DAYS"),
+    ("thresholds", "sccache_min_mib", "CLEAN_SCCACHE_MIN_MIB", 1024, "SCCACHE_MIN_MIB"),
+)
+SWEEP_LIMIT_MAX = 1000000  # Same range as option() in scripts/scratch.py.
 SCHEMA = {
     "workspace": ("dirs", "keep_projects"),
-    "thresholds": tuple(key for key, _, _, _ in THRESHOLDS),
+    "thresholds": tuple(key for key, _, _, _ in THRESHOLDS) + ("sccache_min_mib",),
+    "scratch": ("roots", "pattern") + tuple(
+        key for table, key, _, _, _ in SWEEP_LIMITS if table == "scratch"),
 }
 THRESHOLD_MAX = 99999
 # Same rule and message as the check in cleanup.sh.
@@ -360,6 +376,107 @@ def keep_projects(path, value):
     return list(value)
 
 
+def sweep_limit(path, name, value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        fail(path, f"{name} must be an integer from 1 to {SWEEP_LIMIT_MAX} (got {value!r})")
+    if not 1 <= value <= SWEEP_LIMIT_MAX:
+        fail(path, f"{name} must be from 1 to {SWEEP_LIMIT_MAX} (got {value})")
+    return value
+
+
+def scratch_roots(path, value, environ):
+    """Directories whose idle mktemp-style children the scratch sweep removes.
+
+    Held to the workspace deny set: a root's children are deleted, so it must
+    not be the home directory, a system or volume root, and so on."""
+    name = "scratch.roots"
+    string_list(path, name, value)
+    home = home_dir(environ)
+    rules = deny_rules(home)
+    result, seen = [], set()
+    for entry in value:
+        label = f"{name} entry {entry!r}"
+        if entry == "~" or entry.startswith("~/"):
+            expanded = home + entry[1:]
+        elif entry.startswith("~"):
+            fail(path, f"{label}: ~user paths are not supported")
+        elif not os.path.isabs(entry):
+            fail(path, f"{label} must be absolute or start with ~/")
+        else:
+            expanded = entry
+        expanded = os.path.normpath(expanded)
+        if not os.path.lexists(expanded):
+            fail(path, f"{label} does not exist")
+        if not os.path.isdir(expanded):
+            fail(path, f"{label} is not a directory")
+        try:
+            real = physical(expanded)
+            st = os.stat(expanded)
+            same = os.path.samestat(os.stat(real), st)
+        except OSError as err:
+            fail(path, f"{label} cannot be examined ({err.strerror or err}); "
+                       "refusing to sweep it")
+        if not same or not os.path.isabs(real):
+            fail(path, f"{label} has no stable canonical path; refusing to sweep it")
+        # The helper reads a colon-separated list.
+        if os.pathsep in real or CONTROL.search(real):
+            fail(path, f"{label} resolves to {real!r}, which contains "
+                       f"'{os.pathsep}' or a control character")
+        why = dangerous(real, home, rules)
+        if why:
+            fail(path, f"{label} is {why}; refusing to sweep it")
+        if (st.st_dev, st.st_ino) not in seen:
+            seen.add((st.st_dev, st.st_ino))
+            result.append(real)
+    return result
+
+
+def scratch_pattern(path, value):
+    name = "scratch.pattern"
+    if not isinstance(value, str):
+        fail(path, f"{name} must be a string (got {value!r})")
+    if not value:
+        fail(path, f"{name} must not be empty (remove the key for mktemp-style names)")
+    if CONTROL.search(value):
+        fail(path, f"{name} {value!r} contains a control character")
+    if "/" in value:
+        fail(path, f"{name} {value!r} must match a name, not a path (no '/')")
+    return value
+
+
+def sweep_settings(path, doc, environ, settings):
+    """Resolve the sweep's settings. Environment values are passed through
+    unvalidated, as before: the helpers check them at run time."""
+    scratch = doc.get("scratch", {})
+    file_roots = scratch_roots(path, scratch["roots"], environ) if "roots" in scratch else None
+    file_pattern = scratch_pattern(path, scratch["pattern"]) if "pattern" in scratch else None
+    if environ.get("CLEAN_SCRATCH_ROOTS"):
+        settings["scratch.roots"] = (
+            "env", [r for r in environ["CLEAN_SCRATCH_ROOTS"].split(os.pathsep) if r],
+            "CLEAN_SCRATCH_ROOTS")
+    elif file_roots is not None:
+        settings["scratch.roots"] = ("file", file_roots, None)
+    else:
+        settings["scratch.roots"] = ("default", [], None)
+    if environ.get("CLEAN_SCRATCH_PATTERN"):
+        settings["scratch.pattern"] = ("env", environ["CLEAN_SCRATCH_PATTERN"],
+                                       "CLEAN_SCRATCH_PATTERN")
+    elif file_pattern is not None:
+        settings["scratch.pattern"] = ("file", file_pattern, None)
+    else:
+        settings["scratch.pattern"] = ("default", None, "mktemp-style names")
+    for table, key, var, default, _ in SWEEP_LIMITS:
+        name = f"{table}.{key}"
+        source = doc.get(table, {})
+        file_value = sweep_limit(path, name, source[key]) if key in source else None
+        if environ.get(var):
+            settings[name] = ("env", environ[var], var)
+        elif file_value is not None:
+            settings[name] = ("file", file_value, None)
+        else:
+            settings[name] = ("default", default, None)
+
+
 def env_value(environ, key):
     value = environ.get(key, "")
     if value and CONTROL.search(value):
@@ -424,6 +541,7 @@ def resolve(environ, flag=None):
             settings[name] = ("file", file_value, None)
         else:
             settings[name] = ("default", default, None)
+    sweep_settings(path, doc, environ, settings)
     return path, origin, settings
 
 
@@ -440,6 +558,18 @@ def load_lines(settings):
     for key, _, _, out in THRESHOLDS:
         source, value, _ = settings["thresholds." + key]
         lines.append(f"{out}\t{source}\t{value}")
+    # Sweep settings only when the file sets them: cleanup.sh exports these,
+    # and an environment value or default must reach the helpers untouched.
+    source, roots, _ = settings["scratch.roots"]
+    if source == "file":
+        lines += [f"SCRATCH_ROOT\tfile\t{r}" for r in roots]
+    source, pattern, _ = settings["scratch.pattern"]
+    if source == "file":
+        lines.append(f"SCRATCH_PATTERN\tfile\t{pattern}")
+    for table, key, _, _, out in SWEEP_LIMITS:
+        source, value, _ = settings[f"{table}.{key}"]
+        if source == "file":
+            lines.append(f"{out}\tfile\t{value}")
     return lines
 
 
@@ -448,6 +578,10 @@ def show_lines(path, origin, settings):
     for name, (source, value, note) in settings.items():
         if isinstance(value, list):
             value = "[" + ", ".join(f'"{v}"' for v in value) + "]"
+        elif value is None:
+            value = "none"
+        elif name == "scratch.pattern":
+            value = f'"{value}"'
         lines.append(f"{name} = {value}  ({source}{': ' + note if note else ''})")
     return lines
 
