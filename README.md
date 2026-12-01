@@ -13,8 +13,9 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
 - VS Code extension caches
 - System logs >30 days old
 - Stale `/tmp` clones from dev tools (PR reviews, issue work) — only when idle,
-  with no open handles and no uncommitted/unpushed work; a linked worktree
-  there also passes the ignored-file check below (safety net 9)
+  with no open handles and no uncommitted/unpushed work; full clones and
+  linked worktrees there also pass the ignored-file check below (safety net 9),
+  and a locked worktree is kept unless its lock names a process that is gone
 
 **Per-project (auto-detected):**
 - `node_modules`, `.next` — only when the project itself has been idle >7 days
@@ -103,8 +104,8 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
    worktree, which is why `build` and `dist` are not on the list. `.wrangler`
    is not either, because it can hold local D1/KV data, and ignored files
    such as `.coverage` or `bundle-stats.json` keep the worktree like any
-   other ignored file. A linked worktree directly under `/private/tmp` gets
-   the same check
+   other ignored file. A full clone or linked worktree directly under
+   `/private/tmp` gets the same check
 10. **Unmounted volumes** — git calls a worktree "prunable" when its directory
     is missing, and cannot tell a deleted directory from a disconnected disk.
     A repo's records are pruned only when every missing path is proven gone:

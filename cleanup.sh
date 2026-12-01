@@ -1728,26 +1728,33 @@ for d in /private/tmp/*/; do
         continue
     fi
 
+    # Both `git worktree remove` and the rm -rf of a full clone delete
+    # git-ignored files, and a clone here may be one a person made: the same
+    # bar as any worktree outside the managed roots (unrecoverable_ignored_reason).
+    if reason=$(unrecoverable_ignored_reason "$d"); then
+        keep_item "$d" "$reason"
+        continue
+    fi
+
     if [ -f "$d/.git" ]; then
-        # `git worktree remove` deletes git-ignored files, and a worktree here
-        # may be one a person made: the same bar as any other worktree outside
-        # the managed roots (unrecoverable_ignored_reason).
-        if reason=$(unrecoverable_ignored_reason "$d"); then
-            keep_item "$d" "$reason"
-            continue
-        fi
         # Linked worktree (`.git` is a gitdir pointer file): remove via git so
         # the parent repo's metadata stays consistent. No --force and no rm -rf
         # fallback — if git refuses (state changed since our checks), keep it.
+        main_wt=$(git -C "$d" worktree list --porcelain 2>/dev/null \
+                  | awk '/^worktree / {print substr($0,10); exit}')
+        if [ -z "$main_wt" ]; then
+            keep_item "$d" "parent repository not found"
+            continue
+        fi
+        # Last, as in worktree_removable: a lock is released only on a worktree
+        # that is otherwise removable, and only when its owner is provably gone
+        # (--check unlocks nothing). A kept lock records the reason itself.
+        release_stale_lock "$main_wt" "$physical_d" || continue
         size_kib=$(get_size_kib "$d") || { step_failed "$d" "measure worktree"; continue; }
         size=$(bytes_to_human "$size_kib")
         echo "  [stale tmp worktree] $d ($size)"
         if [ "$CHECK_MODE" = false ]; then
-            main_wt=$(git -C "$d" worktree list --porcelain 2>/dev/null \
-                      | awk '/^worktree / {print substr($0,10); exit}')
-            if [ -z "$main_wt" ]; then
-                step_failed "$d" "locate parent repository"
-            elif remove_registered_worktree "$main_wt" "$(cd "$d" && pwd -P)"; then
+            if remove_registered_worktree "$main_wt" "$physical_d"; then
                 record_item removed "$d" "stale tmp worktree" "$((size_kib * 1024))"
             fi
         else
