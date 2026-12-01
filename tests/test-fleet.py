@@ -1232,5 +1232,94 @@ class Fleet(unittest.TestCase):
         self.assertTrue((self.project / "old file.pyc").exists())
 
 
+    def tmp_pass_runs(self, tmp):
+        """--check, then a live run, of the whole tool with the /tmp clone pass
+        confined to fixtures named after `tmp`. Every other /private/tmp entry is
+        hidden by the git stub, the system cache sweeps and reports are stubbed
+        out, and every tool-native cache command is a no-op stub, so the live
+        run changes nothing outside the fixture HOME, workspace and `tmp`."""
+        self.stub("python3", 'case "$*" in *system_sweep.py*|*system_report.py*) exit 0;; esac\n'
+                  'exec /usr/bin/python3 "$@"')
+        self.stub("git", f'case "$*" in *"{tmp}"*) ;; *"/private/tmp/"*) exit 1;; esac\n'
+                  'exec /usr/bin/git "$@"')
+        for tool in ("brew", "pip", "uv", "pnpm", "bun"):
+            self.stub(tool, "exit 0")
+        self.stub("docker", "exit 1")
+        for mode in (["--check"], []):
+            result = self.cli(*mode, "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            items = json.loads(result.stdout)["items"]
+            self.assertEqual([i for i in items if i["status"] == "failed"], [], mode)
+            yield mode, {i["path"]: (i["status"], i["reason"]) for i in items}
+
+    def test_tmp_full_clone_gets_the_ignored_file_check(self):
+        git, holder = self.closed_issue_repo()
+        git(self.project, "push", "-q", "origin", "main")
+        tmp = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="clean-fixture-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        env_clone, deps_clone = Path(f"{tmp}-env"), Path(f"{tmp}-deps")
+        for clone in (env_clone, deps_clone):
+            self.addCleanup(shutil.rmtree, clone, ignore_errors=True)
+            git(self.root, "clone", "-q", str(self.root / "remote.git"), str(clone))
+            (clone / ".git/info/exclude").write_text(".env\nnode_modules/\n")
+        (env_clone / ".env").write_text("only copy")
+        (deps_clone / "node_modules/pkg").mkdir(parents=True)
+        (deps_clone / "node_modules/pkg/index.js").write_text("module.exports = 1\n")
+        self.backdate(env_clone, deps_clone)
+
+        for mode, status in self.tmp_pass_runs(tmp):
+            check = mode == ["--check"]
+            self.assertEqual(status[str(env_clone)], ("kept", "ignored file not regenerable: .env"))
+            self.assertEqual((env_clone / ".env").read_text(), "only copy")
+            self.assertEqual(status[str(deps_clone)],
+                             ("would_remove" if check else "removed", "stale tmp clone"))
+            self.assertEqual(deps_clone.exists(), check)
+
+    def test_tmp_worktree_locks_are_honored_in_check_and_live(self):
+        git, holder = self.closed_issue_repo()
+        tmp = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="clean-fixture-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        dead = "claude agent a (pid 999999 start Tue Oct 27 23:12:16 2026)"
+        cases = {  # n: (worktree, lock, kept reason or None if removed)
+            211: (Path(f"{tmp}-plain"), "kept by hand", "locked: kept by hand"),
+            212: (Path(f"{tmp}-live"), self.live_lock(), f"locked by running process {os.getpid()}"),
+            213: (Path(f"{tmp}-dead"), dead, None),
+        }
+        for n, (wt, lock, _) in cases.items():
+            self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+            holder(n, wt, lock)
+        # A worktree whose parent repository was deleted is kept as well.
+        orphan_repo, orphan = self.root / "gone-repo", Path(f"{tmp}-orphan")
+        self.addCleanup(shutil.rmtree, orphan, ignore_errors=True)
+        git(self.root, "init", "-q", "-b", "main", str(orphan_repo))
+        git(orphan_repo, "commit", "--allow-empty", "-m", "base")
+        git(orphan_repo, "worktree", "add", "-q", "--detach", str(orphan), "main")
+        shutil.rmtree(orphan_repo)
+        self.backdate(*(wt for wt, _, _ in cases.values()), orphan)
+
+        for mode, status in self.tmp_pass_runs(tmp):
+            check = mode == ["--check"]
+            branches = git(self.project, "branch", "--format=%(refname:short)").split()
+            for n, (wt, _, reason) in cases.items():
+                branch = f"{self.project}:feature/issue-{n}"
+                if reason:
+                    self.assertEqual(status[str(wt)], ("kept", reason), mode)
+                    self.assertTrue(wt.is_dir())
+                    self.assertTrue(self.locked(git, self.project, wt))
+                    self.assertEqual(status[branch], ("kept", f"checked out in worktree {wt}"))
+                    self.assertIn(f"feature/issue-{n}", branches)
+                else:
+                    self.assertEqual(status[str(wt)],
+                                     ("would_remove" if check else "removed", "stale tmp worktree"))
+                    self.assertEqual(status[branch],
+                                     ("would_remove" if check else "removed", "closed issue"))
+                    self.assertEqual(wt.exists(), check)
+                    self.assertEqual(f"feature/issue-{n}" in branches, check)
+                    if check:  # --check unlocks nothing
+                        self.assertTrue(self.locked(git, self.project, wt))
+            self.assertNotIn(status.get(str(orphan), ("kept",))[0], ("would_remove", "removed"))
+            self.assertTrue(orphan.is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()

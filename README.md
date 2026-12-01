@@ -13,8 +13,9 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
 - VS Code extension caches
 - System logs >30 days old
 - Stale `/tmp` clones from dev tools (PR reviews, issue work) — only when idle,
-  with no open handles and no uncommitted/unpushed work; a linked worktree
-  there also passes the ignored-file check below (safety net 9)
+  with no open handles and no uncommitted/unpushed work; full clones and
+  linked worktrees there also pass the ignored-file check below (safety net 9),
+  and a locked worktree is kept unless its lock names a process that is gone
 
 **Per-project (auto-detected):**
 - `node_modules`, `.next` — only when the project itself has been idle >7 days
@@ -103,8 +104,8 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
    worktree, which is why `build` and `dist` are not on the list. `.wrangler`
    is not either, because it can hold local D1/KV data, and ignored files
    such as `.coverage` or `bundle-stats.json` keep the worktree like any
-   other ignored file. A linked worktree directly under `/private/tmp` gets
-   the same check
+   other ignored file. A full clone or linked worktree directly under
+   `/private/tmp` gets the same check
 10. **Unmounted volumes** — git calls a worktree "prunable" when its directory
     is missing, and cannot tell a deleted directory from a disconnected disk.
     A repo's records are pruned only when every missing path is proven gone:
@@ -250,6 +251,15 @@ node_modules_days = 7
 worktree_days = 14
 lake_days = 7
 tmp_clone_hours = 1
+sccache_min_mib = 1024
+
+[scratch]
+roots = ["/Volumes/Build/scratch"]        # extra scratch roots (none by default)
+pattern = "review-*.tmp"                  # default: mktemp-style names
+tmp_days = 7
+session_days = 3
+scratch_days = 7
+npx_days = 7
 ```
 
 | Key | Environment variable | Default |
@@ -263,6 +273,16 @@ tmp_clone_hours = 1
 | `thresholds.worktree_days` | `CLEAN_WORKTREE_AGE_DAYS` | `14` |
 | `thresholds.lake_days` | `CLEAN_LAKE_AGE_DAYS` | `7` |
 | `thresholds.tmp_clone_hours` | `CLEAN_TMP_AGE_HOURS` | `1` |
+| `thresholds.sccache_min_mib` | `CLEAN_SCCACHE_MIN_MIB` | `1024` |
+| `scratch.roots` | `CLEAN_SCRATCH_ROOTS` (colon-separated) | none |
+| `scratch.pattern` | `CLEAN_SCRATCH_PATTERN` | mktemp-style names |
+| `scratch.tmp_days` | `CLEAN_TMP_AGE_DAYS` | `7` |
+| `scratch.session_days` | `CLEAN_SESSION_AGE_DAYS` | `3` |
+| `scratch.scratch_days` | `CLEAN_SCRATCH_AGE_DAYS` | `7` |
+| `scratch.npx_days` | `CLEAN_NPX_AGE_DAYS` | `7` |
+
+The `[scratch]` keys and `sccache_min_mib` configure the
+[scratch and package-cache sweep](#scratch-directories-and-package-caches).
 
 - **Location**: `--config FILE` beats `CLEAN_CONFIG=FILE`, which beats
   `${XDG_CONFIG_HOME:-~/.config}/clean/config.toml`. A missing default file is
@@ -300,6 +320,11 @@ tmp_clone_hours = 1
   again; if it has since been replaced (by a symlink, for example), the run
   stops before anything is cleaned.
   Paths are taken literally: `$VAR` and `~user` are not expanded.
+  `scratch.roots` entries follow the same rules, because their idle children
+  are deleted: absolute or `~/`, existing directories, and nothing the
+  workspace rules refuse (a volume root or mount point included; use a folder
+  inside it). `scratch.pattern` must be a non-empty name pattern without `/`.
+  `sccache_min_mib` and the `[scratch]` day counts range from 1 to 1000000.
 - **TOML reader**: Python 3.11's `tomllib`, else `tomli`, else the copy inside
   pip that ships with the macOS developer tools' Python 3.9. If a config file
   exists and none of them is available, the run stops with an error.
@@ -437,7 +462,8 @@ and candidate counts and sizes grouped by prefix. The default idle thresholds
 are 3 days for Claude sessions and 7 days for temporary directories, additional
 scratch roots, and npx entries. Set `CLEAN_SESSION_AGE_DAYS`,
 `CLEAN_TMP_AGE_DAYS`, `CLEAN_SCRATCH_AGE_DAYS`, or `CLEAN_NPX_AGE_DAYS`
-to override them.
+to override them, or set the `[scratch]` keys in the
+[config file](#config-file).
 
 Additional roots and custom temporary directories consider directories with a
 dot followed by a 6–16 character alphanumeric suffix containing mixed case or

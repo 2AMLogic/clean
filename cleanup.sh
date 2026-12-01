@@ -188,7 +188,8 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "Config file (optional): \${XDG_CONFIG_HOME:-~/.config}/clean/config.toml"
     echo "  [workspace]   dirs = [\"~/code\"], keep_projects = [\"name\"]"
     echo "  [thresholds]  venv_days, pycache_days, target_days, node_modules_days,"
-    echo "                worktree_days, lake_days, tmp_clone_hours"
+    echo "                worktree_days, lake_days, tmp_clone_hours, sccache_min_mib"
+    echo "  [scratch]     roots, pattern, tmp_days, session_days, scratch_days, npx_days"
     echo "  Precedence: flag > environment > config file > built-in default."
     echo "  Unknown keys, wrong types and unsafe workspace dirs are errors."
     echo ""
@@ -296,6 +297,9 @@ if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
     cfg=$(python3 -I -B "$SCRIPT_DIR/scripts/config.py" load ${CONFIG_FLAG:+--config "$CONFIG_FLAG"}) || exit 2
     PROJECT_DIRS=()
     KEEP_PROJECTS=""
+    # Start empty: bash imports environment variables as shell variables, so
+    # an inherited scratch_roots would otherwise seed the list unvalidated.
+    scratch_roots=""
     while IFS=$'\t' read -r key source value; do
         case "$key" in
             "") ;;
@@ -317,9 +321,19 @@ if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
             WORKTREE_AGE_DAYS) WORKTREE_AGE_DAYS=$value ;;
             LAKE_AGE_DAYS) LAKE_AGE_DAYS=$value ;;
             TMP_AGE_HOURS) TMP_AGE_HOURS=$value ;;
+            # Sweep settings, emitted only when the file sets them, reach
+            # scripts/system_sweep.py as the variables it already reads.
+            SCRATCH_ROOT) scratch_roots="${scratch_roots:+$scratch_roots:}$value" ;;
+            SCRATCH_PATTERN) export CLEAN_SCRATCH_PATTERN=$value ;;
+            SCRATCH_TMP_DAYS) export CLEAN_TMP_AGE_DAYS=$value ;;
+            SCRATCH_SESSION_DAYS) export CLEAN_SESSION_AGE_DAYS=$value ;;
+            SCRATCH_SCRATCH_DAYS) export CLEAN_SCRATCH_AGE_DAYS=$value ;;
+            SCRATCH_NPX_DAYS) export CLEAN_NPX_AGE_DAYS=$value ;;
+            SCCACHE_MIN_MIB) export CLEAN_SCCACHE_MIN_MIB=$value ;;
             *) die "internal error: unexpected config key '$key'" ;;
         esac
     done <<< "$cfg"
+    [ -z "${scratch_roots:-}" ] || export CLEAN_SCRATCH_ROOTS=$scratch_roots
 fi
 for value in "$VENV_AGE_DAYS" "$TMP_AGE_HOURS" "$PYCACHE_AGE_DAYS" "$TARGET_AGE_DAYS" "$NODE_MODULES_AGE_DAYS" "$WORKTREE_AGE_DAYS" "$LAKE_AGE_DAYS"; do
     [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || die "age thresholds must be positive decimal integers (1–99999)"
@@ -1717,26 +1731,33 @@ for d in /private/tmp/*/; do
         continue
     fi
 
+    # Both `git worktree remove` and the rm -rf of a full clone delete
+    # git-ignored files, and a clone here may be one a person made: the same
+    # bar as any worktree outside the managed roots (unrecoverable_ignored_reason).
+    if reason=$(unrecoverable_ignored_reason "$d"); then
+        keep_item "$d" "$reason"
+        continue
+    fi
+
     if [ -f "$d/.git" ]; then
-        # `git worktree remove` deletes git-ignored files, and a worktree here
-        # may be one a person made: the same bar as any other worktree outside
-        # the managed roots (unrecoverable_ignored_reason).
-        if reason=$(unrecoverable_ignored_reason "$d"); then
-            keep_item "$d" "$reason"
-            continue
-        fi
         # Linked worktree (`.git` is a gitdir pointer file): remove via git so
         # the parent repo's metadata stays consistent. No --force and no rm -rf
         # fallback — if git refuses (state changed since our checks), keep it.
+        main_wt=$(git -C "$d" worktree list --porcelain 2>/dev/null \
+                  | awk '/^worktree / {print substr($0,10); exit}')
+        if [ -z "$main_wt" ]; then
+            keep_item "$d" "parent repository not found"
+            continue
+        fi
+        # Last, as in worktree_removable: a lock is released only on a worktree
+        # that is otherwise removable, and only when its owner is provably gone
+        # (--check unlocks nothing). A kept lock records the reason itself.
+        release_stale_lock "$main_wt" "$physical_d" || continue
         size_kib=$(get_size_kib "$d") || { step_failed "$d" "measure worktree"; continue; }
         size=$(bytes_to_human "$size_kib")
         echo "  [stale tmp worktree] $d ($size)"
         if [ "$CHECK_MODE" = false ]; then
-            main_wt=$(git -C "$d" worktree list --porcelain 2>/dev/null \
-                      | awk '/^worktree / {print substr($0,10); exit}')
-            if [ -z "$main_wt" ]; then
-                step_failed "$d" "locate parent repository"
-            elif remove_registered_worktree "$main_wt" "$(cd "$d" && pwd -P)"; then
+            if remove_registered_worktree "$main_wt" "$physical_d"; then
                 record_item removed "$d" "stale tmp worktree" "$((size_kib * 1024))"
             fi
         else
