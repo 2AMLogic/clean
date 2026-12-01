@@ -22,7 +22,7 @@ HOME="$TMP/home"
 PROJECT_DIR="$TMP/GitHub"
 mkdir -p "$HOME/.codex" "$HOME/.local/bin" "$PROJECT_DIR"
 for p in squad loomish codexsrv desktopsrv linkedcli keeper envkeep plain trusted relsrv \
-         casecli firmcli danglecli casemcp firmmcp casecodex relcli hopcli; do
+         casecli firmcli danglecli casemcp firmmcp casecodex relcli hopcli midcli; do
     mkdir -p "$PROJECT_DIR/$p/node_modules" "$PROJECT_DIR/$p/dist"
 done
 R="$(cd "$PROJECT_DIR" && pwd -P)"
@@ -114,6 +114,12 @@ ln -s "../../../GitHub/relcli/dist/cli.js" "$HOME/.local/bin/relcli"
 mkdir -p "$TMP/hops"
 ln -s "../GitHub/hopcli/dist/cli.js" "$TMP/hops/hopcli"
 ln -s "$TMP/hops/hopcli" "$HOME/.local/bin/hopcli"
+# A chain whose first hop is a link inside a project (node_modules/.bin) and
+# whose last hop leaves it: the CLI still runs through the project.
+mkdir -p "$PROJECT_DIR/midcli/node_modules/.bin" "$TMP/outside/pkg"
+: > "$TMP/outside/pkg/cli.js"
+ln -s "$TMP/outside/pkg/cli.js" "$PROJECT_DIR/midcli/node_modules/.bin/midcli"
+ln -s "$PROJECT_DIR/midcli/node_modules/.bin/midcli" "$HOME/.local/bin/midcli"
 mkdir -p "$PROJECT_DIR/keeper/.loom-local"
 echo '{"clean": {"keepBuildArtifacts": true}}' > "$PROJECT_DIR/keeper/.loom-local/fleet-repo.json"
 CLEAN_KEEP_PROJECTS="envkeep"
@@ -174,6 +180,7 @@ expect "no python3: CLI linked into ~/.local/bin"   "$(why linkedcli)"  linked
 expect "no python3: dangling link"                  "$(why danglecli)"  linked
 expect "no python3: relative link target"           "$(why relcli)"     linked
 expect "no python3: chain of links"                 "$(why hopcli)"     linked
+expect "no python3: project holding a middle hop"   "$(why midcli)"     linked
 if [ "$case_link" = true ]; then
     expect "no python3: link target in another case" "$(why casecli)"   linked
 else
