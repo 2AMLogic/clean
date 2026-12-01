@@ -22,17 +22,32 @@ HOME="$TMP/home"
 PROJECT_DIR="$TMP/GitHub"
 mkdir -p "$HOME/.codex" "$HOME/.local/bin" "$PROJECT_DIR"
 for p in squad loomish codexsrv desktopsrv linkedcli keeper envkeep plain trusted relsrv \
-         casecli firmcli danglecli; do
+         casecli firmcli danglecli casemcp firmmcp casecodex relcli hopcli midcli; do
     mkdir -p "$PROJECT_DIR/$p/node_modules" "$PROJECT_DIR/$p/dist"
 done
 R="$(cd "$PROJECT_DIR" && pwd -P)"
 PROJECT_DIR="$R"
+# Spellings of the same directories in another case and through the data
+# volume; MCP configs below name projects through them. On a filesystem that
+# lacks the feature the paths simply do not exist and the tests are skipped.
+UPPER_R="$(dirname "$R")/$(basename "$R" | tr '[:lower:]' '[:upper:]')"
+case_mcp=false
+if [ "$UPPER_R" != "$R" ] && [ "$UPPER_R/casemcp" -ef "$R/casemcp" ]; then case_mcp=true; fi
+firm_mcp=false
+if [ "/System/Volumes/Data$R/firmmcp" -ef "$R/firmmcp" ]; then firm_mcp=true; fi
+# Not a selected project: a path to it in another case must protect nothing.
+mkdir -p "$TMP/unselected/srv/dist"
+UNSEL_UPPER="$TMP/UNSELECTED/srv/dist/index.js"
 
 # ~/.claude.json: a user server (absolute path) and a per-project server; the
 # "projects" keys themselves must NOT count.
 cat > "$HOME/.claude.json" <<JSON
-{"mcpServers": {"loom": {"command": "node", "args": ["$R/loomish/dist/index.js"]}},
+{"mcpServers": {"loom": {"command": "node", "args": ["$R/loomish/dist/index.js"]},
+                "casemcp": {"command": "node", "args": ["$UPPER_R/casemcp/dist/index.js"]},
+                "firmmcp": {"command": "node", "args": ["/System/Volumes/Data$R/firmmcp/dist/index.js"]},
+                "unsel": {"command": "node", "args": ["$UNSEL_UPPER"]}},
  "projects": {"$R/trusted": {"allowedTools": []},
+              "$UPPER_R/trusted": {"allowedTools": []},
               "$R/plain": {"mcpServers": {"x": {"command": "node", "args": ["../relsrv/dist/index.js"]}}}}}
 JSON
 # A project .mcp.json with the runtime in an env var, relative to the project.
@@ -46,9 +61,16 @@ cat > "$HOME/.codex/config.toml" <<TOML
 [projects."$R/trusted"]
 trust_level = "trusted"
 
+[projects."$UPPER_R/trusted"]
+trust_level = "trusted"
+
 [mcp_servers.codexsrv]
 command = "node"
 args = ["$R/codexsrv/dist/index.js"]
+
+[mcp_servers.casecodex]
+command = "node"
+args = ["$UPPER_R/casecodex/dist/index.js"]
 TOML
 mkdir -p "$HOME/Library/Application Support/Claude"
 cat > "$HOME/Library/Application Support/Claude/claude_desktop_config.json" <<JSON
@@ -84,6 +106,20 @@ if [ "$SPELLED" != "$R" ] && [ "$SPELLED" -ef "$R" ]; then
 fi
 # A link whose target file is gone still names its project.
 ln -s "$PROJECT_DIR/danglecli/dist/missing.js" "$HOME/.local/bin/danglecli"
+# A relative target (resolved against the link's directory), and a chain of
+# two links whose last hop is relative.
+: > "$PROJECT_DIR/relcli/dist/cli.js"
+: > "$PROJECT_DIR/hopcli/dist/cli.js"
+ln -s "../../../GitHub/relcli/dist/cli.js" "$HOME/.local/bin/relcli"
+mkdir -p "$TMP/hops"
+ln -s "../GitHub/hopcli/dist/cli.js" "$TMP/hops/hopcli"
+ln -s "$TMP/hops/hopcli" "$HOME/.local/bin/hopcli"
+# A chain whose first hop is a link inside a project (node_modules/.bin) and
+# whose last hop leaves it: the CLI still runs through the project.
+mkdir -p "$PROJECT_DIR/midcli/node_modules/.bin" "$TMP/outside/pkg"
+: > "$TMP/outside/pkg/cli.js"
+ln -s "$TMP/outside/pkg/cli.js" "$PROJECT_DIR/midcli/node_modules/.bin/midcli"
+ln -s "$PROJECT_DIR/midcli/node_modules/.bin/midcli" "$HOME/.local/bin/midcli"
 mkdir -p "$PROJECT_DIR/keeper/.loom-local"
 echo '{"clean": {"keepBuildArtifacts": true}}' > "$PROJECT_DIR/keeper/.loom-local/fleet-repo.json"
 CLEAN_KEEP_PROJECTS="envkeep"
@@ -112,6 +148,20 @@ if [ "$firm_link" = true ]; then
 else
     echo "skip  link target spelled via the data volume: no firmlinked data volume"
 fi
+expect "relative link target"                       "$(why relcli)"     linked
+expect "chain of links into a project"              "$(why hopcli)"     linked
+if [ "$case_mcp" = true ]; then
+    expect "MCP path spelled in another case"       "$(why casemcp)"    mcp
+    expect "Codex MCP path spelled in another case" "$(why casecodex)"  mcp
+else
+    echo "skip  MCP paths spelled in another case: case-sensitive filesystem"
+fi
+if [ "$firm_mcp" = true ]; then
+    expect "MCP path spelled via the data volume"   "$(why firmmcp)"    mcp
+else
+    echo "skip  MCP path spelled via the data volume: no firmlinked data volume"
+fi
+expect "unselected project in another case: none"   "$(runtime_project_reason "$TMP/unselected/srv" || echo -)" -
 expect "Loom keepBuildArtifacts"                    "$(why keeper)"     keepBuildArtifacts
 expect "CLEAN_KEEP_PROJECTS"                        "$(why envkeep)"    CLEAN_KEEP_PROJECTS
 expect "a trusted/opened project is not a runtime"  "$(why trusted)"    -
@@ -126,6 +176,27 @@ discover_runtime_projects
 expect "no python3: .mcp.json still scanned"        "$(why squad)"      mcp
 expect "no python3: ~/.claude.json skipped"         "$(why loomish)"    -
 expect "no python3: Codex still scanned"            "$(why codexsrv)"   mcp
+expect "no python3: CLI linked into ~/.local/bin"   "$(why linkedcli)"  linked
+expect "no python3: dangling link"                  "$(why danglecli)"  linked
+expect "no python3: relative link target"           "$(why relcli)"     linked
+expect "no python3: chain of links"                 "$(why hopcli)"     linked
+expect "no python3: project holding a middle hop"   "$(why midcli)"     linked
+if [ "$case_link" = true ]; then
+    expect "no python3: link target in another case" "$(why casecli)"   linked
+else
+    echo "skip  no python3: link target in another case: case-sensitive filesystem"
+fi
+if [ "$firm_link" = true ]; then
+    expect "no python3: link via the data volume"   "$(why firmcli)"    linked
+else
+    echo "skip  no python3: link via the data volume: no firmlinked data volume"
+fi
+if [ "$case_mcp" = true ]; then
+    expect "no python3: Codex path in another case" "$(why casecodex)"  mcp
+else
+    echo "skip  no python3: Codex path in another case: case-sensitive filesystem"
+fi
+expect "no python3: trusted project not a runtime"  "$(why trusted)"    -
 unset -f python3
 
 # Every selected project that contains a link target is protected, under each
