@@ -7,12 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Added
 
 - Agent scratch directories directly in the home and cache directories (`~/loom-<issue>-<role>[.XXXXXX]`, `~/.cache/loom-<issue>-worktrees.XXXXXX`, and names added with `scratch.home_globs` / `scratch.cache_globs`) are removed when idle for `thresholds.home_scratch_days` (7), not in use, and holding only clean, pushed git trees; linked worktrees inside go through `git worktree remove` on their repository. Any other content keeps the whole directory, with the reason and the path inside it. See [Home scratch directories](README.md#home-scratch-directories). (#28)
 - With `--aggressive`, unused Lean (elan) and Rust (rustup) toolchains are removed with `elan toolchain uninstall` / `rustup toolchain uninstall`. Toolchains that are the default, active, an override, `RUSTUP_TOOLCHAIN`, pinned by a `lean-toolchain` or `rust-toolchain(.toml)` in a workspace project or registered worktree, linked or custom, or installed in the last 14 days are kept, and an incomplete keep set keeps every toolchain of that manager. A normal run and `--check` list each toolchain with its reason or size. Scoped runs skip the step, and a run with no workspace projects keeps every toolchain. (#30)
 - Opt-in pruning of Codex session history: `[retention] codex_sessions_days = N` (7 or more) in the config file removes `rollout-*.jsonl` files older than N days from the dated directories under `~/.codex/sessions`, keeping open, hard-linked and recent files, and removes date directories it empties. Off by default; skipped in `--project` runs. The report suggests a setting for each large agent-history store. (#32)
 - Old versioned tool installs under `~/.loom/opt/<tool>-<version>` are removed when they are unreferenced, lower than the referenced version, idle for 30 days and not in use. The rollback copy is kept unless `--aggressive`. Each version keeps its `xdg/data` and `xdg/state`. See [Versioned tool installs](README.md#versioned-tool-installs). (#31)
+- The scratch and package-cache sweep reads its settings from the config file: `[scratch]` `roots`, `pattern`, `tmp_days`, `session_days`, `scratch_days` and `npx_days`, and `thresholds.sccache_min_mib`. A matching environment variable still takes precedence. (#34)
 
 ### Changed
 
@@ -24,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A full clone directly under `/private/tmp` gets the same ignored-file check as a worktree there. A clone whose only ignored content is a build-output directory such as `node_modules/` or `target/` is still removed; one holding an ignored file such as `.env`, or an ignored directory with another name such as `dist/` or `build/`, is now kept, and the reason names the path. Some clones removed before are now kept. (#51)
 - A locked worktree directly under `/private/tmp` is kept, with the lock reason, in `--check` as in a live run, and the closed-issue branch it holds is reported kept. Only a lock whose owner process is gone is released, in a live run. A worktree there whose parent repository cannot be found is kept instead of failing the run. (#51)
 - A workspace directory under a folder you cannot read is reported as "cannot be examined (Permission denied)" instead of "does not exist". (#43)
+- Runtime-project detection matches MCP config paths and linked CLIs by directory identity, so a project reached through a symlink or a differently spelled path is still kept. (#55)
+- An auto-detected workspace, or one named by `CLEAN_PROJECT_DIR`, gets the same validation as a config-file workspace, and every workspace is re-checked before its projects are listed. (#56)
+- An external worktree is no longer kept only because it holds a tool cache that ignores itself or a `.benchmarks` directory. (#59)
 
 ## [0.6.0] - 2026-11-30
 
