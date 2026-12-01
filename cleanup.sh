@@ -457,6 +457,122 @@ has_unpushed_work() {
     return 1
 }
 
+# A locked worktree is only safe to unlock when its lock names an owner process
+# that no longer exists. Claude Code writes `... (pid N start <lstart>)`.
+# Any other lock is the owner's explicit request to keep the worktree.
+#
+# Fail-safe rule for a PID that is still alive: `ps -o lstart=` output depends
+# on the locale and timezone, and the lock may have been written under different
+# ones, so a start time that merely looks different does not prove the PID was
+# reused. We treat the PID as reused only when both timestamps have the C-locale
+# shape `Www Mmm D HH:MM:SS YYYY` and their seconds differ (timezone offsets are
+# whole minutes, so seconds are the same in every timezone). Anything else (no
+# recorded start, an unparseable or localized timestamp, matching seconds) keeps
+# the worktree. A reused PID can therefore keep a worktree locked forever; that
+# is acceptable, unlocking a live owner's worktree is not.
+#
+# The owner counts as gone only when `ps` provably works in this run (it reports
+# our own start time) and then reports nothing for the owner's PID. A failing
+# `ps` (sandbox, permissions, missing binary) keeps the worktree, as an `lsof`
+# failure does in has_open_handles.
+release_stale_lock() {
+    local project="$1" wt="$2" git_dir reason pid start now shape start_s now_s
+    if ! git_dir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null); then
+        keep_item "$wt" "lock state unreadable"
+        return 1
+    fi
+    [ -f "$git_dir/locked" ] || return 0
+    reason=$(head -1 "$git_dir/locked")
+    pid=$(sed -nE 's/.*\(pid ([0-9]+) start ([^)]*)\).*/\1/p' <<< "$reason")
+    start=$(sed -nE 's/.*\(pid ([0-9]+) start ([^)]*)\).*/\2/p' <<< "$reason")
+    if [ -z "$pid" ]; then
+        keep_item "$wt" "locked: ${reason:-no reason given}"
+        return 1
+    fi
+    if [ -z "$(LC_ALL=C ps -p $$ -o lstart= 2>/dev/null)" ]; then
+        keep_item "$wt" "locked by process $pid; ps unavailable, owner status unknown"
+        return 1
+    fi
+    # Gone means ps exits non-zero with no output; anything else is alive.
+    if now=$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null) || [ -n "$now" ]; then
+        # Collapse ps's padding without word-splitting (no glob expansion).
+        now=$(printf '%s' "$now" | tr -s ' ' | sed 's/^ //; s/ $//')
+        start=$(printf '%s' "$start" | tr -s ' ' | sed 's/^ //; s/ $//')
+        shape='^[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$'
+        start_s=$(grep -E "$shape" <<< "$start" | sed -E 's/.*:([0-9]{2}) [0-9]{4}$/\1/') || true
+        now_s=$(grep -E "$shape" <<< "$now" | sed -E 's/.*:([0-9]{2}) [0-9]{4}$/\1/') || true
+        if [ -z "$start_s" ] || [ -z "$now_s" ] || [ "$start_s" = "$now_s" ]; then
+            keep_item "$wt" "locked by running process $pid"
+            return 1
+        fi
+    fi
+    [ "$CHECK_MODE" = true ] && return 0
+    if ! (cd "$project" && git worktree unlock "$wt"); then
+        step_failed "$wt" "unlock stale worktree lock"
+        return 1
+    fi
+}
+
+# Remove a registered worktree via git. No --force and no rm -rf fallback: if
+# git refuses (e.g. files appeared between our checks and now), report git's
+# reason and leave it for a future run.
+remove_registered_worktree() {
+    local project="$1" wt="$2" err
+    if err=$(cd "$project" && git worktree remove "$wt" 2>&1); then
+        return 0
+    fi
+    err=$(printf '%s\n' "$err" | grep -m1 -E '^(fatal|error):' || printf '%s\n' "$err" | head -1)
+    step_failed "$wt" "git worktree remove refused: ${err#*: }"
+    return 1
+}
+
+# Prints the paths of the linked worktrees (never the main checkout) that have
+# branch $2 of repo $1 checked out, one per line, whether or not their
+# directories still exist.
+# Fails when git cannot list the worktrees, so callers never read an error as
+# "not checked out anywhere".
+branch_worktrees() {
+    local list
+    list=$(git -C "$1" worktree list --porcelain 2>/dev/null) || return 1
+    awk -v ref="refs/heads/$2" '
+        /^worktree / { path = substr($0, 10); n++; next }
+        $0 == "branch " ref && n > 1 { print path }' <<< "$list"
+}
+
+# Succeeds when directory $1 exists and is reached without any symlink: its
+# physical path (pwd -P) is exactly $1. Fails if it is missing or unresolvable.
+is_physical_dir() {
+    local real
+    real=$(cd "$1" 2>/dev/null && pwd -P) && [ "$real" = "$1" ]
+}
+
+# Decides whether path $2 is a worktree this tool manages for project $1 (a
+# physical path). It succeeds only when $2 sits at least one component below
+# <project>/.loom/worktrees or <project>/.claude/worktrees, that root is a real
+# directory (not a symlink, e.g. to another disk), and $2 itself resolves to
+# the same physical path. On failure it prints the reason to keep the item.
+managed_worktree_reason() {
+    local project="$1" path="$2" root found=""
+    for root in "$project/.loom/worktrees" "$project/.claude/worktrees"; do
+        case "$path" in "$root"/?*) found=$root; break ;; esac
+    done
+    if [ -z "$found" ]; then
+        echo "outside managed roots"; return 1
+    fi
+    if [ ! -e "$found" ] && [ ! -L "$found" ]; then
+        echo "worktree root missing"; return 1
+    fi
+    if ! is_physical_dir "$found"; then
+        echo "symlinked worktree root"; return 1
+    fi
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        echo "missing"; return 1
+    fi
+    if ! is_physical_dir "$path"; then
+        echo "reached through a symlink or unresolvable"; return 1
+    fi
+}
+
 # Safety: check if any process has open file handles in this directory.
 # Returns 0 (true) if there ARE open handles — caller should skip.
 has_open_handles() {
@@ -818,8 +934,17 @@ if command -v pip >/dev/null; then
 fi
 if command -v uv >/dev/null; then
     term_line step "uv cache"
-    if cache=$(uv cache dir); then clean_cache "$cache" "uv cache prune" uv cache prune
-    else step_failed uv "locate cache"; fi
+    # uv waits up to 300s for its cache lock. A lock held by another uv
+    # process means the cache is in use: skip rather than block or fail.
+    # lsof exits 1 only when nobody holds the file; any other failure means
+    # we cannot tell, so skip as well.
+    if ! cache=$(uv cache dir); then step_failed uv "locate cache"
+    elif [ "$CHECK_MODE" = false ] && [ -e "$cache/.lock" ] \
+         && { lsof -t "$cache/.lock" >/dev/null 2>&1; [ $? -ne 1 ]; }; then
+        record_item skipped "$cache" "uv cache in use by another uv process (or lsof unavailable)"
+    else
+        UV_LOCK_TIMEOUT=30 clean_cache "$cache" "uv cache prune" uv cache prune
+    fi
 fi
 
 # HuggingFace cache (info-only — interactive cleanup recommended)
@@ -983,10 +1108,10 @@ for d in /private/tmp/*/; do
         if [ "$CHECK_MODE" = false ]; then
             main_wt=$(git -C "$d" worktree list --porcelain 2>/dev/null \
                       | awk '/^worktree / {print substr($0,10); exit}')
-            if [ -n "$main_wt" ] && (cd "$main_wt" 2>/dev/null && git worktree remove "$(cd "$d" && pwd -P)" 2>/dev/null); then
+            if [ -z "$main_wt" ]; then
+                step_failed "$d" "locate parent repository"
+            elif remove_registered_worktree "$main_wt" "$(cd "$d" && pwd -P)"; then
                 record_item removed "$d" "stale tmp worktree" "$((size_kib * 1024))"
-            else
-                step_failed "$d" "git worktree remove refused"
             fi
         else
             record_item would_remove "$d" "stale tmp worktree" "$((size_kib * 1024))"
@@ -1206,18 +1331,22 @@ for project in "${PROJECTS[@]}"; do
     project_name=$(basename "$project")
     has_worktrees=false
     has_branches=false
+    wt_would_remove=""
 
     # Walk every subdir under .loom/worktrees/ and .claude/worktrees/.
     # issue-N dirs use the closed-issue check; everything else uses age-based safety.
     for worktree_root in "$project/.loom/worktrees" "$project/.claude/worktrees"; do
         [ -d "$worktree_root" ] || continue
-        if [ "$(cd "$worktree_root" && pwd -P)" != "$worktree_root" ]; then
+        if ! is_physical_dir "$worktree_root"; then
             keep_item "$worktree_root" "symlinked worktree root"
             continue
         fi
         for worktree_dir in "$worktree_root"/*; do
             [ -d "$worktree_dir" ] || continue
-            if [ -L "$worktree_dir" ]; then keep_item "$worktree_dir" "symlink"; continue; fi
+            if ! reason=$(managed_worktree_reason "$project" "$worktree_dir"); then
+                keep_item "$worktree_dir" "$reason"
+                continue
+            fi
             has_worktrees=true
 
             wt_name=$(basename "$worktree_dir")
@@ -1266,6 +1395,10 @@ for project in "${PROJECTS[@]}"; do
                 echo "  [STALE] $project_name $label"
             fi
 
+            if [ -f "$worktree_dir/.git" ] && ! release_stale_lock "$project" "$worktree_dir"; then
+                wt_skipped=$((wt_skipped + 1))
+                continue
+            fi
             size_kib=$(get_size_kib "$worktree_dir") || { step_failed "$worktree_dir" "measure worktree"; continue; }
             if [ "$CHECK_MODE" = false ]; then
                 worktree_abs="$(cd "$worktree_dir" && pwd -P)"
@@ -1273,10 +1406,9 @@ for project in "${PROJECTS[@]}"; do
                     # Registered worktree: no --force and no rm -rf fallback —
                     # if git refuses (e.g. files appeared between our checks
                     # and now), leave it for a future run.
-                    if (cd "$project" && git worktree remove "$worktree_abs" 2>/dev/null); then
+                    if remove_registered_worktree "$project" "$worktree_abs"; then
                         record_item removed "$worktree_dir" "worktree" "$((size_kib * 1024))"
                     else
-                        step_failed "$worktree_dir" "git worktree remove refused"
                         wt_skipped=$((wt_skipped + 1))
                         continue
                     fi
@@ -1287,6 +1419,10 @@ for project in "${PROJECTS[@]}"; do
                 fi
             else
                 record_item would_remove "$worktree_dir" "worktree" "$((size_kib * 1024))"
+                # Physical path (managed_worktree_reason checked it), the same
+                # path a live run hands to `git worktree remove`. The branch
+                # step uses this list to preview branches those removals free.
+                [ -f "$worktree_dir/.git" ] && wt_would_remove+="$worktree_dir"$'\n'
             fi
             wt_cleaned=$((wt_cleaned + 1))
         done
@@ -1308,7 +1444,37 @@ for project in "${PROJECTS[@]}"; do
             if [ "$issue_state" = "CLOSED" ]; then
                 if [ -z "$(git -C "$project" branch -r --contains "$branch")" ]; then
                     keep_item "$project:$branch" "commits unavailable on a remote"
-                elif [ "$CHECK_MODE" = true ]; then
+                    continue
+                fi
+                # git refuses to delete a branch checked out in a worktree.
+                # This step never removes, unlocks or prunes a worktree: the
+                # worktree pass above is the only place that does, under its
+                # own rules. A worktree it removed no longer holds its branch,
+                # so that branch is deleted here in the same run. Any other
+                # holder (managed or not, present or missing) keeps the branch.
+                if ! holders=$(branch_worktrees "$project" "$branch"); then
+                    keep_item "$project:$branch" "cannot list worktrees"
+                    continue
+                fi
+                held=""
+                while IFS= read -r holder; do
+                    [ -n "$holder" ] || continue
+                    # --check removed nothing. A holder the worktree pass
+                    # previewed as would_remove (same physical path, as git
+                    # matches it) is gone by now in a live run.
+                    if [ "$CHECK_MODE" = true ] \
+                       && holder_abs=$(cd "$holder" 2>/dev/null && pwd -P) \
+                       && grep -qxF -- "$holder_abs" <<< "$wt_would_remove"; then
+                        continue
+                    fi
+                    held=$holder
+                    break
+                done <<< "$holders"
+                if [ -n "$held" ]; then
+                    keep_item "$project:$branch" "checked out in worktree $held"
+                    continue
+                fi
+                if [ "$CHECK_MODE" = true ]; then
                     record_item would_remove "$project:$branch" "closed issue"
                 elif git -C "$project" branch -D "$branch"; then
                     record_item removed "$project:$branch" "closed issue"
