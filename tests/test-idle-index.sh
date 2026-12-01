@@ -74,7 +74,10 @@ cat > "$fixture/bin/gh" <<'EOF'
 exit 1
 EOF
 printf '#!/bin/sh\nexit 1\n' > "$fixture/bin/brew"
-chmod +x "$fixture/bin/gh" "$fixture/bin/brew"
+# No open handles: an unrelated process holding the temp dir open must not
+# decide a test about index mtimes (#47).
+printf '#!/bin/sh\nexit 1\n' > "$fixture/bin/lsof"
+chmod +x "$fixture/bin/gh" "$fixture/bin/brew" "$fixture/bin/lsof"
 run_clean() {
     env HOME="$fixture/home" PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
         /bin/bash "$script" --worktrees-only --project "$project" "$@" \
