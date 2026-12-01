@@ -41,7 +41,10 @@ class SweepTests(unittest.TestCase):
     def age(self, path):
         for root, dirs, files in os.walk(path, topdown=False):
             for name in dirs + files:
-                os.utime(Path(root) / name, (1, 1), follow_symlinks=False)
+                try:
+                    os.utime(Path(root) / name, (1, 1), follow_symlinks=False)
+                except FileNotFoundError:
+                    pass  # git's background maintenance removes its lock file mid-walk
         os.utime(path, (1, 1))
 
     def folder(self, name):
@@ -302,7 +305,10 @@ class VersionedInstallTests(unittest.TestCase):
     def age(self):
         for root, dirs, files in os.walk(self.home, topdown=False):
             for name in dirs + files:
-                os.utime(Path(root) / name, (1, 1), follow_symlinks=False)
+                try:
+                    os.utime(Path(root) / name, (1, 1), follow_symlinks=False)
+                except FileNotFoundError:
+                    pass  # git's background maintenance removes its lock file mid-walk
 
     def run_step(self, preview=False, aggressive=False, scoped=False, projects=()):
         self.events.write_bytes(b"")
