@@ -101,7 +101,8 @@ class Reports(unittest.TestCase):
             self.assertIn(f"1/1  {file.parent}", text)
             self.assertIn("opencode-1.2/xdg (no reference", text)
             self.assertNotIn("opencode-1.20/xdg (no reference", text)
-            self.assertIn("estimated reclaimable", text)
+            self.assertIn("Unused toolchains: see the Toolchains step", text)
+            self.assertNotIn("Review with", text)
             self.assertEqual(file.read_text(), "old")
 
 

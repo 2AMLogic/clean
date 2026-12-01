@@ -495,28 +495,7 @@ def tool_homes(home, projects, codex_days=None):
         if hint:
             print(f"    {hint}")
         if path == elan or path == rust:
-            if path == elan:
-                cmd = "elan toolchain gc"
-                result = query_toolchains("elan", elan, ["toolchain", "gc", "--json"])
-                try:
-                    names = json.loads(result or "{}")["unused_toolchains"]
-                    candidates = [elan / "toolchains" / name.replace("/", "--").replace(":", "---")
-                                  for name in names if isinstance(name, str) and ".." not in name]
-                except (KeyError, TypeError, ValueError):
-                    candidates = None
-                label = "estimated reclaimable"
-            else:
-                cmd = "rustup toolchain list -v"
-                result = query_toolchains("rustup", rust.parent, ["toolchain", "list", "-v"])
-                # Local overrides outside this workspace may still use these.
-                candidates = None if result is None else [
-                    rust / line.split()[0] for line in result.splitlines()
-                    if line.strip() and "(active" not in line and "(default" not in line
-                    and "/" not in line.split()[0] and line.split()[0] not in (".", "..")]
-                label = "outside the active/default toolchains; verify project pins"
-            estimate = "estimate unavailable" if candidates is None else (
-                f"{human(sum(footprint(p, now)[0] for p in candidates))} {label}")
-            print(f"    Review with `{cmd}` ({estimate})")
+            print("    Unused toolchains: see the Toolchains step of system cleanup (removed with --aggressive)")
     if not rows:
         print("  No known tool homes found")
 

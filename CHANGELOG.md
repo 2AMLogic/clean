@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- With `--aggressive`, unused Lean (elan) and Rust (rustup) toolchains are removed with `elan toolchain uninstall` / `rustup toolchain uninstall`. Toolchains that are the default, active, an override, `RUSTUP_TOOLCHAIN`, pinned by a `lean-toolchain` or `rust-toolchain(.toml)` in a workspace project or registered worktree, linked or custom, or installed in the last 14 days are kept, and an incomplete keep set keeps every toolchain of that manager. A normal run and `--check` list each toolchain with its reason or size. Scoped runs skip the step, and a run with no workspace projects keeps every toolchain. (#30)
 - Opt-in pruning of Codex session history: `[retention] codex_sessions_days = N` (7 or more) in the config file removes `rollout-*.jsonl` files older than N days from the dated directories under `~/.codex/sessions`, keeping open, hard-linked and recent files, and removes date directories it empties. Off by default; skipped in `--project` runs. The report suggests a setting for each large agent-history store. (#32)
 - Old versioned tool installs under `~/.loom/opt/<tool>-<version>` are removed when they are unreferenced, lower than the referenced version, idle for 30 days and not in use. The rollback copy is kept unless `--aggressive`. Each version keeps its `xdg/data` and `xdg/state`. See [Versioned tool installs](README.md#versioned-tool-installs). (#31)
 
