@@ -457,18 +457,17 @@ remove_registered_worktree() {
     return 1
 }
 
-# Prints the path of the linked worktree (never the main checkout) that has
-# branch $2 of repo $1 checked out, plus a second line "prunable" when git
-# already knows that worktree's directory is gone.
+# Prints the paths of the linked worktrees (never the main checkout) that have
+# branch $2 of repo $1 checked out, one per line, whether or not their
+# directories still exist.
 # Fails when git cannot list the worktrees, so callers never read an error as
 # "not checked out anywhere".
-branch_worktree() {
+branch_worktrees() {
     local list
     list=$(git -C "$1" worktree list --porcelain 2>/dev/null) || return 1
     awk -v ref="refs/heads/$2" '
-        /^worktree / { path = substr($0, 10); n++; hit = 0; next }
-        $0 == "branch " ref && n > 1 { hit = 1; print path; next }
-        /^prunable/ && hit { print "prunable" }' <<< "$list"
+        /^worktree / { path = substr($0, 10); n++; next }
+        $0 == "branch " ref && n > 1 { print path }' <<< "$list"
 }
 
 # Succeeds when directory $1 exists and is reached without any symlink: its
@@ -479,32 +478,28 @@ is_physical_dir() {
 }
 
 # Decides whether path $2 is a worktree this tool manages for project $1 (a
-# physical path). Both the worktree pass and the closed-issue branch step use
-# it. It succeeds only when $2 sits at least one component below
+# physical path). It succeeds only when $2 sits at least one component below
 # <project>/.loom/worktrees or <project>/.claude/worktrees, that root is a real
 # directory (not a symlink, e.g. to another disk), and $2 itself resolves to
-# the same physical path. With $3 = prunable, the directory is already gone,
-# so the nearest surviving ancestor must resolve that way instead. On failure
-# it prints the reason to keep the item.
+# the same physical path. On failure it prints the reason to keep the item.
 managed_worktree_reason() {
-    local project="$1" path="$2" root found="" p
+    local project="$1" path="$2" root found=""
     for root in "$project/.loom/worktrees" "$project/.claude/worktrees"; do
         case "$path" in "$root"/?*) found=$root; break ;; esac
     done
     if [ -z "$found" ]; then
         echo "outside managed roots"; return 1
     fi
+    if [ ! -e "$found" ] && [ ! -L "$found" ]; then
+        echo "worktree root missing"; return 1
+    fi
     if ! is_physical_dir "$found"; then
         echo "symlinked worktree root"; return 1
     fi
-    p=$path
-    if [ "${3:-}" = prunable ]; then
-        while [ "$p" != "$found" ] && [ ! -e "$p" ] && [ ! -L "$p" ]; do p=$(dirname "$p"); done
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        echo "missing"; return 1
     fi
-    if [ ! -e "$p" ] && [ ! -L "$p" ]; then
-        echo "unreachable"; return 1
-    fi
-    if ! is_physical_dir "$p"; then
+    if ! is_physical_dir "$path"; then
         echo "reached through a symlink or unresolvable"; return 1
     fi
 }
@@ -1267,6 +1262,7 @@ for project in "${PROJECTS[@]}"; do
     project_name=$(basename "$project")
     has_worktrees=false
     has_branches=false
+    wt_would_remove=""
 
     # Walk every subdir under .loom/worktrees/ and .claude/worktrees/.
     # issue-N dirs use the closed-issue check; everything else uses age-based safety.
@@ -1354,6 +1350,10 @@ for project in "${PROJECTS[@]}"; do
                 fi
             else
                 record_item would_remove "$worktree_dir" "worktree" "$((size_kib * 1024))"
+                # Physical path (managed_worktree_reason checked it), the same
+                # path a live run hands to `git worktree remove`. The branch
+                # step uses this list to preview branches those removals free.
+                [ -f "$worktree_dir/.git" ] && wt_would_remove+="$worktree_dir"$'\n'
             fi
             wt_cleaned=$((wt_cleaned + 1))
         done
@@ -1377,53 +1377,33 @@ for project in "${PROJECTS[@]}"; do
                     keep_item "$project:$branch" "commits unavailable on a remote"
                     continue
                 fi
-                # git refuses to delete a branch checked out in any worktree.
-                # Only a holder under this project's managed worktree roots may
-                # be removed here (same safety bar as other worktrees). A holder
-                # anywhere else may be a hand-made worktree, and `git worktree
-                # remove` would also delete its git-ignored files (.env, local
-                # databases), which the WIP checks cannot see. Keep the branch
-                # with a reason instead; cleaning outside worktrees is not this
-                # step's job. git records a holder's path as text, so a managed
-                # root moved elsewhere and symlinked back still looks managed;
-                # managed_worktree_reason checks the physical path, exactly as
-                # the worktree pass does.
-                if ! holder=$(branch_worktree "$project" "$branch"); then
+                # git refuses to delete a branch checked out in a worktree.
+                # This step never removes, unlocks or prunes a worktree: the
+                # worktree pass above is the only place that does, under its
+                # own rules. A worktree it removed no longer holds its branch,
+                # so that branch is deleted here in the same run. Any other
+                # holder (managed or not, present or missing) keeps the branch.
+                if ! holders=$(branch_worktrees "$project" "$branch"); then
                     keep_item "$project:$branch" "cannot list worktrees"
                     continue
                 fi
-                if [ -n "$holder" ]; then
-                    holder_path=$(head -1 <<< "$holder")
-                    holder_state=$(sed -n 2p <<< "$holder")
-                    if ! reason=$(managed_worktree_reason "$project" "$holder_path" "$holder_state"); then
-                        keep_item "$project:$branch" "checked out in worktree $holder_path: $reason"
+                held=""
+                while IFS= read -r holder; do
+                    [ -n "$holder" ] || continue
+                    # --check removed nothing. A holder the worktree pass
+                    # previewed as would_remove (same physical path, as git
+                    # matches it) is gone by now in a live run.
+                    if [ "$CHECK_MODE" = true ] \
+                       && holder_abs=$(cd "$holder" 2>/dev/null && pwd -P) \
+                       && grep -qxF -- "$holder_abs" <<< "$wt_would_remove"; then
                         continue
                     fi
-                    if [ "$holder_state" = prunable ]; then
-                        # The holder's directory is already gone. Note that
-                        # `git worktree prune` clears the records of every
-                        # missing, unlocked worktree in this repo, not just this
-                        # one (metadata only; no files are touched).
-                        [ "$CHECK_MODE" = true ] || git -C "$project" worktree prune
-                    elif ! worktree_is_stale_and_safe "$project_name" "$holder_path" "$holder_path" \
-                         || ! release_stale_lock "$project" "$holder_path"; then
-                        keep_item "$project:$branch" "checked out in worktree $holder_path"
-                        continue
-                    else
-                        size_kib=$(get_size_kib "$holder_path") || size_kib=0
-                        if [ "$CHECK_MODE" = true ]; then
-                            # Direct children of a managed root were already
-                            # previewed by the worktree pass above.
-                            case "$(dirname "$holder_path")" in
-                                "$project/.loom/worktrees"|"$project/.claude/worktrees") ;;
-                                *) record_item would_remove "$holder_path" "worktree of closed-issue branch" "$((size_kib * 1024))" ;;
-                            esac
-                        else
-                            remove_registered_worktree "$project" "$holder_path" || continue
-                            record_item removed "$holder_path" "worktree of closed-issue branch" "$((size_kib * 1024))"
-                            wt_cleaned=$((wt_cleaned + 1))
-                        fi
-                    fi
+                    held=$holder
+                    break
+                done <<< "$holders"
+                if [ -n "$held" ]; then
+                    keep_item "$project:$branch" "checked out in worktree $held"
+                    continue
                 fi
                 if [ "$CHECK_MODE" = true ]; then
                     record_item would_remove "$project:$branch" "closed issue"
