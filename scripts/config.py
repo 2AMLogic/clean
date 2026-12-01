@@ -16,6 +16,7 @@ before cleanup.sh has touched anything.
 import difflib
 import os
 import re
+import stat
 import sys
 import unicodedata
 
@@ -179,10 +180,38 @@ SYSTEM_DENIED = ("/Users", "/Users/Shared", "/Volumes", "/System", "/System/Volu
                  "/private/tmp")
 HOME_DENIED = ("Library", "Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music",
                ".ssh", ".gnupg")
+# Package-manager and toolchain locations (workspaces only, not --project).
+# *_TOOL_DENIED: the path itself and its ancestors are refused; folders inside it
+# such as /usr/local/src or ~/.local/src stay usable. *_TOOL_TREES: the path and
+# everything inside it, at any depth, are refused. The variables relocate
+# them: an absolute value of a TOOL_HOME_VARS variable is refused as itself,
+# its ancestors and its contents; a TOOL_PREFIX_VARS value (which may be
+# /usr/local) as itself and its ancestors.
+SYSTEM_TOOL_DENIED = ("/usr/local",)
+SYSTEM_TOOL_TREES = ("/opt/homebrew", "/usr/local/Cellar", "/usr/local/Caskroom",
+                     "/usr/local/Homebrew", "/Library/Developer")
+HOME_TOOL_DENIED = (".local",)
+HOME_TOOL_TREES = (".config", ".cache", ".local/share", ".local/lib", ".local/state",
+                   ".cargo", ".rustup", ".elan")
+TOOL_HOME_VARS = ("CARGO_HOME", "RUSTUP_HOME", "ELAN_HOME", "HOMEBREW_CELLAR",
+                  "HOMEBREW_REPOSITORY")
+TOOL_PREFIX_VARS = ("HOMEBREW_PREFIX",)
+TOOL_TREE = "a package-manager or toolchain tree"
 MAX_DEPTH = 4096
 
 
-def deny_rules(home, checkout=CHECKOUT):
+def tool_homes(environ, names):
+    """(path, label) for each relocated tool location named in the environment."""
+    homes = []
+    for var in names:
+        value = (environ or {}).get(var, "")
+        if os.path.isabs(value) and not CONTROL.search(value):
+            path = os.path.normpath(value)
+            homes.append((path, f"{path} ({var})"))
+    return homes
+
+
+def deny_rules(home, checkout=CHECKOUT, environ=None):
     """The workspace deny set for this home. Tests substitute fixture paths.
 
     denied: (path, label) - the candidate must not be the path or an ancestor.
@@ -190,12 +219,18 @@ def deny_rules(home, checkout=CHECKOUT):
     levels below the path (max None: any depth). Paths that do not exist are
     skipped; every other failure to examine one rejects the candidate."""
     denied = [("/", "the filesystem root"), (home, "your home directory")]
-    denied += [(p, p) for p in SYSTEM_DENIED]
-    denied += [(os.path.join(home, name), os.path.join(home, name)) for name in HOME_DENIED]
+    denied += [(p, p) for p in SYSTEM_DENIED + SYSTEM_TOOL_DENIED]
+    denied += [(os.path.join(home, name), os.path.join(home, name))
+               for name in HOME_DENIED + HOME_TOOL_DENIED]
     below = [(p, 1, 1, "a volume root") for p in ("/Volumes", "/mnt", "/media")]
     below += [(os.path.join(home, "Library"), 1, 1, "a folder of ~/Library"),
               ("/private/var/folders", 0, 3, "a per-user temporary or cache folder"),
               (checkout, 0, None, "clean's own checkout")]
+    trees = [(p, p) for p in SYSTEM_TOOL_TREES]
+    trees += [(os.path.join(home, name), os.path.join(home, name)) for name in HOME_TOOL_TREES]
+    trees += tool_homes(environ, TOOL_HOME_VARS)
+    denied += tool_homes(environ, TOOL_HOME_VARS + TOOL_PREFIX_VARS)
+    below += [(p, 0, None, f"{label} or a folder inside it ({TOOL_TREE})") for p, label in trees]
     return {"denied": denied, "below": below, "mounts": True}
 
 
@@ -284,9 +319,16 @@ def physical(path):
 
 def workspace_root(path, label, expanded, home, rules):
     """Validate one workspace root; return (canonical path, os.stat of it)."""
-    if not os.path.lexists(expanded):
+    # One stat, so a permission problem on a parent is not reported as a
+    # missing directory (os.path.lexists is False on EACCES too).
+    try:
+        mode = os.stat(expanded).st_mode
+    except (FileNotFoundError, NotADirectoryError):
         fail(path, f"{label} does not exist")
-    if not os.path.isdir(expanded):
+    except OSError as err:
+        fail(path, f"{label} cannot be examined "
+                   f"({err.strerror or err}); refusing to treat its children as projects")
+    if not stat.S_ISDIR(mode):
         fail(path, f"{label} is not a directory")
     if not os.access(expanded, os.R_OK | os.X_OK):
         fail(path, f"{label} is not readable")
@@ -318,7 +360,7 @@ def env_workspace_dir(environ):
     value = environ["CLEAN_PROJECT_DIR"]
     home = home_dir(environ)
     real, _ = workspace_root(None, f"CLEAN_PROJECT_DIR {value!r}", os.path.abspath(value),
-                             home, deny_rules(home))
+                             home, deny_rules(home, environ=environ))
     return real
 
 
@@ -348,7 +390,7 @@ def workspace_dirs(path, value, environ):
     if not value:
         fail(path, f"{name} must not be empty (remove the key to auto-detect)")
     home = home_dir(environ)
-    rules = deny_rules(home)
+    rules = deny_rules(home, environ=environ)
     result, seen = [], set()
     for entry in value:
         if entry == "~" or entry.startswith("~/"):
@@ -392,7 +434,7 @@ def scratch_roots(path, value, environ):
     name = "scratch.roots"
     string_list(path, name, value)
     home = home_dir(environ)
-    rules = deny_rules(home)
+    rules = deny_rules(home, environ=environ)
     result, seen = [], set()
     for entry in value:
         label = f"{name} entry {entry!r}"
@@ -515,7 +557,7 @@ def resolve(environ, flag=None):
         found = [home + "/" + d for d in AUTO_WORKSPACES if os.path.isdir(home + "/" + d)]
         if found:
             real, _ = workspace_root(None, f"auto-detected workspace {found[0]!r}", found[0],
-                                     home, deny_rules(home))
+                                     home, deny_rules(home, environ=environ))
             found = [real]
         settings["workspace.dirs"] = ("default", found, "auto-detected" if found else
                                       "none found")

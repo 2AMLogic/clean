@@ -7,10 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Package-manager and toolchain locations are refused as workspaces: `/usr/local`, `~/.local`, and anything inside `/opt/homebrew`, `/usr/local/Cellar`, `/usr/local/Caskroom`, `/usr/local/Homebrew`, `/Library/Developer`, `~/.config`, `~/.cache`, `~/.local/share`, `~/.local/lib`, `~/.local/state`, `~/.cargo`, `~/.rustup` and `~/.elan`, or the trees that `CARGO_HOME`, `RUSTUP_HOME`, `ELAN_HOME`, `HOMEBREW_CELLAR` and `HOMEBREW_REPOSITORY` name. A config file that lists one of them now stops with exit status 2. Volume roots stay refused; use a subdirectory of the volume. (#43)
+
 ### Fixed
 
 - A full clone directly under `/private/tmp` gets the same ignored-file check as a worktree there. A clone whose only ignored content is a build-output directory such as `node_modules/` or `target/` is still removed; one holding an ignored file such as `.env`, or an ignored directory with another name such as `dist/` or `build/`, is now kept, and the reason names the path. Some clones removed before are now kept. (#51)
 - A locked worktree directly under `/private/tmp` is kept, with the lock reason, in `--check` as in a live run, and the closed-issue branch it holds is reported kept. Only a lock whose owner process is gone is released, in a live run. A worktree there whose parent repository cannot be found is kept instead of failing the run. (#51)
+- A workspace directory under a folder you cannot read is reported as "cannot be examined (Permission denied)" instead of "does not exist". (#43)
 
 ## [0.6.0] - 2026-11-30
 

@@ -575,6 +575,132 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((status, out), (2, ""))
         self.assertEqual(err, "clean: internal error in config.py: RuntimeError: boom\n")
 
+    def test_tool_trees_in_home_are_denied(self):
+        """~/.config, ~/.cache, ~/.cargo, ~/.rustup, ~/.elan and their contents;
+        ~/.local itself and its share/lib/state trees, but not ~/.local/src."""
+        home = str(self.home)
+        for name in (".config/clean", ".cache/uv", ".cargo/registry", ".rustup/toolchains",
+                     ".elan/toolchains", ".local/share/uv", ".local/lib/python3",
+                     ".local/state/x", ".local/src/proj", "code"):
+            (self.home / name).mkdir(parents=True)
+        tree = "or a folder inside it (a package-manager or toolchain tree)"
+        for name in (".config", ".cache", ".cargo", ".rustup", ".elan",
+                     ".local/share", ".local/lib", ".local/state"):
+            for path in (f"{home}/{name}", str(Path(home, name, os.listdir(Path(home, name))[0]))):
+                with self.subTest(path=path):
+                    self.assertEqual(config.dangerous(path, home, config.deny_rules(home)),
+                                     f"{home}/{name} {tree}")
+        self.assertEqual(config.dangerous(f"{home}/.local", home), f"{home}/.local")
+        link = self.temp / "to-registry"
+        link.symlink_to(self.home / ".cargo" / "registry")
+        self.fails(f'[workspace]\ndirs = ["{link}"]\n', f"is {home}/.cargo {tree}; refusing")
+        self.fails('[workspace]\ndirs = ["~/.config"]\n', f"is {home}/.config {tree}")
+        self.fails('[workspace]\ndirs = ["~/.cache/uv"]\n', f"is {home}/.cache {tree}")
+        self.fails('[workspace]\ndirs = ["~/.local"]\n', f"is {home}/.local; refusing")
+        self.env_fails(f"{home}/.rustup/toolchains", f"is {home}/.rustup {tree}")
+        for ok in ("~/.local/src", "~/code"):
+            with self.subTest(path=ok):
+                self.assertEqual(values(self.load(f'[workspace]\ndirs = ["{ok}"]\n'),
+                                        "WORKSPACE_DIR"), [("file", home + ok[1:])])
+        # The default auto-detected workspace is unaffected.
+        (self.home / "GitHub").mkdir()
+        self.assertEqual(values(self.load(), "WORKSPACE_DIR"), [("default", f"{home}/GitHub")])
+
+    def test_system_tool_trees_with_fixture_paths(self):
+        """/usr/local, /opt/homebrew, /Library/Developer and the Homebrew trees,
+        substituted by fixture paths so nothing outside the fixture is touched."""
+        root = self.temp / "sys"
+        for name in ("usr/local/src/proj", "usr/local/Cellar/python", "usr/local/Caskroom/x",
+                     "usr/local/Homebrew/Library", "opt/homebrew/lib",
+                     "Library/Developer/CommandLineTools"):
+            (root / name).mkdir(parents=True)
+        trees = tuple(str(root / p) for p in ("opt/homebrew", "usr/local/Cellar",
+                                               "usr/local/Caskroom", "usr/local/Homebrew",
+                                               "Library/Developer"))
+        patch = mock.patch.multiple(config, SYSTEM_TOOL_DENIED=(str(root / "usr/local"),),
+                                    SYSTEM_TOOL_TREES=trees)
+        patch.start()
+        self.addCleanup(patch.stop)
+        tree = "or a folder inside it (a package-manager or toolchain tree)"
+        local = str(root / "usr/local")
+        self.fails(f'[workspace]\ndirs = ["{local}"]\n', f"is {local}; refusing")
+        self.fails(f'[workspace]\ndirs = ["{root / "usr"}"]\n', f"is an ancestor of {local}")
+        for top, child in (("opt/homebrew", "opt/homebrew/lib"),
+                           ("usr/local/Cellar", "usr/local/Cellar/python"),
+                           ("usr/local/Caskroom", "usr/local/Caskroom/x"),
+                           ("usr/local/Homebrew", "usr/local/Homebrew/Library"),
+                           ("Library/Developer", "Library/Developer/CommandLineTools")):
+            for path in (root / top, root / child):
+                with self.subTest(path=path):
+                    self.fails(f'[workspace]\ndirs = ["{path}"]\n', f"is {root / top} {tree}")
+        link = self.temp / "to-homebrew"
+        link.symlink_to(root / "opt/homebrew/lib")
+        self.fails(f'[workspace]\ndirs = ["{link}"]\n', f"is {root / 'opt/homebrew'} {tree}")
+        self.env_fails(str(root / "Library/Developer"), f"is {root / 'Library/Developer'} {tree}")
+        self.assertEqual(values(self.load(f'[workspace]\ndirs = ["{local}/src"]\n'),
+                                "WORKSPACE_DIR"), [("file", f"{local}/src")])
+
+    def test_real_system_tool_paths_are_denied(self):
+        """Read-only checks of the real paths that exist on this host."""
+        home = str(self.home)
+        paths = [p for p in ("/usr/local", "/opt/homebrew", "/usr/local/Cellar",
+                             "/usr/local/Caskroom", "/usr/local/Homebrew", "/Library/Developer")
+                 if os.path.isdir(p)]
+        for top in paths[1:]:
+            children = sorted(os.path.join(top, n) for n in os.listdir(top)
+                              if os.path.isdir(os.path.join(top, n)))
+            paths += children[:1]
+        if not paths:
+            self.skipTest("none of the tool paths exist on this host")
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertIsNotNone(config.dangerous(path, home, config.deny_rules(home)))
+
+    def test_relocated_tool_homes_are_denied(self):
+        tools = self.temp / "tools"
+        names = {"CARGO_HOME": "cargo", "RUSTUP_HOME": "rustup", "ELAN_HOME": "elan",
+                 "HOMEBREW_CELLAR": "Cellar", "HOMEBREW_REPOSITORY": "Homebrew"}
+        for name in names.values():
+            (tools / name / "inner").mkdir(parents=True)
+        (tools / "prefix" / "src").mkdir(parents=True)
+        env = {var: str(tools / name) for var, name in names.items()}
+        env["HOMEBREW_PREFIX"] = str(tools / "prefix")
+        tree = "or a folder inside it (a package-manager or toolchain tree)"
+        for var, name in names.items():
+            for path in (tools / name, tools / name / "inner"):
+                with self.subTest(var=var, path=path):
+                    self.fails(f'[workspace]\ndirs = ["{path}"]\n',
+                               f"is {tools / name} ({var})", env=env)
+            self.fails(f'[workspace]\ndirs = ["{tools / name / "inner"}"]\n',
+                       f"is {tools / name} ({var}) {tree}", env=env)
+        self.fails(f'[workspace]\ndirs = ["{tools}"]\n', "is an ancestor of", env=env)
+        self.fails(f'[workspace]\ndirs = ["{tools / "prefix"}"]\n',
+                   f"is {tools / 'prefix'} (HOMEBREW_PREFIX); refusing", env=env)
+        self.env_fails(str(tools / "cargo" / "inner"), f"is {tools / 'cargo'} (CARGO_HOME)",
+                       CARGO_HOME=str(tools / "cargo"))
+        # Inside the Homebrew prefix stays usable; unset or relative values add nothing.
+        self.assertEqual(values(self.load(f'[workspace]\ndirs = ["{tools / "prefix/src"}"]\n',
+                                          env=env), "WORKSPACE_DIR"),
+                         [("file", str(tools / "prefix/src"))])
+        self.load(f'[workspace]\ndirs = ["{tools / "cargo"}"]\n')
+        self.load(f'[workspace]\ndirs = ["{tools / "cargo"}"]\n', env={"CARGO_HOME": "cargo"})
+
+    def test_unreadable_parent_is_reported_as_unexaminable(self):
+        locked = self.temp / "locked"
+        (locked / "inner").mkdir(parents=True)
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        if os.access(locked, os.X_OK):
+            self.skipTest("running as root; permissions are not enforced")
+        inner = str(locked / "inner")
+        self.fails(f'[workspace]\ndirs = ["{inner}"]\n',
+                   f"entry {inner!r} cannot be examined (Permission denied); refusing")
+        self.env_fails(inner, "cannot be examined (Permission denied)")
+        status, _, err = self.run_main("check", env=dict(
+            self.env, CLEAN_CONFIG=self.write(f'[workspace]\ndirs = ["{inner}"]\n')))
+        self.assertNotIn("does not exist", err)
+        self.fails(f'[workspace]\ndirs = ["{self.temp}/missing"]\n', "does not exist")
+
 
 class ScheduleTests(unittest.TestCase):
     def setUp(self):
@@ -721,6 +847,16 @@ class SweepConfigTests(unittest.TestCase):
         for text, message in cases:
             with self.subTest(text=text):
                 self.fails(text, message)
+
+    def test_relocated_tool_homes_are_refused_as_scratch_roots(self):
+        cargo = self.temp / "tools" / "cargo"
+        (cargo / "inner").mkdir(parents=True)
+        for root in (cargo, cargo / "inner"):
+            with self.subTest(root=root):
+                self.fails(f'[scratch]\nroots = ["{root}"]\n',
+                           f"is {cargo} (CARGO_HOME)", env={"CARGO_HOME": str(cargo)})
+        # Without the variable the same directory is an ordinary root.
+        self.load(f'[scratch]\nroots = ["{cargo}"]\n')
 
     def test_symlink_to_home_is_refused_as_a_scratch_root(self):
         alias = self.temp / "alias"
