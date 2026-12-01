@@ -529,7 +529,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("thresholds.tmp_clone_hours = 5  (env: CLEAN_TMP_AGE_HOURS)", out)
         self.assertIn("thresholds.pycache_days = 14  (default)", out)
         self.assertEqual(len(out.splitlines()),
-                         3 + len(config.THRESHOLDS) + 2 + len(config.SWEEP_LIMITS) + 1)
+                         3 + len(config.THRESHOLDS) + 2 + len(config.SWEEP_LIMITS) + 1 + 3)
 
     def test_usage(self):
         for argv in ((), ("nope",), ("load", "--config"), ("load", "--config", ""),
@@ -974,6 +974,86 @@ class RetentionConfigTests(unittest.TestCase):
                 status, shown, _ = self.run_main("show", "--config", self.write(text), env=self.env)
                 self.assertEqual(status, 0)
                 self.assertIn(f"{self.NAME} = {days}  (file)", shown)
+
+
+class HomeScratchConfigTests(unittest.TestCase):
+    """scratch.home_globs, scratch.cache_globs and thresholds.home_scratch_days:
+    file only, emitted only when the file sets them."""
+    setUp = ConfigTests.setUp
+    write = ConfigTests.write
+    run_main = ConfigTests.run_main
+    load = ConfigTests.load
+    fails = ConfigTests.fails
+    KEYS = ("HOME_SCRATCH_DAYS", "HOME_SCRATCH_GLOB", "CACHE_SCRATCH_GLOB")
+
+    def scratch(self, records):
+        return [r for r in records if r[0] in self.KEYS]
+
+    def test_pattern_validation(self):
+        bad = [
+            ('"*"', "must start with at least 3 literal characters before any wildcard"),
+            ('"lo*"', "must start with at least 3 literal characters"),
+            ('"?oom-*"', "must start with at least 3 literal characters"),
+            ('"ab[c]-*"', "must start with at least 3 literal characters"),
+            ('"[l]oom-*"', "must start with at least 3 literal characters"),
+            ('""', "must not contain an empty string"),
+            ('"loom/x*"', "must match a name, not a path (no '/')"),
+            ('"/tmp/loom-*"', "must match a name, not a path"),
+            ('".cache*"', "must not start with '.'"),
+            ('"..."', "must not start with '.'"),
+            ('"loom\\\\-*"', "must not contain '\\'"),
+            ('"loom-\\t*"', "contains a control character"),
+            ('"loom-\\u007f*"', "contains a control character"),
+            ("3", "must contain only strings"),
+        ]
+        for key in ("home_globs", "cache_globs"):
+            for value, message in bad:
+                with self.subTest(key=key, value=value):
+                    self.fails(f"[scratch]\n{key} = [{value}]\n", f"scratch.{key}")
+                    self.fails(f"[scratch]\n{key} = [{value}]\n", message)
+            with self.subTest(key=key, value="not a list"):
+                self.fails(f'[scratch]\n{key} = "loom-*"\n', f"scratch.{key} must be a list of strings")
+
+    def test_threshold_validation(self):
+        name = "thresholds.home_scratch_days"
+        for value, message in (("0", "must be from 1 to 99999"), ("100000", "must be from 1 to 99999"),
+                               ('"7"', "must be an integer"), ("true", "must be an integer"),
+                               ("7.0", "must be an integer")):
+            with self.subTest(value=value):
+                self.fails(f"[thresholds]\nhome_scratch_days = {value}\n", f"{name} {message}")
+        self.fails("[scratch]\nhome_scratch_days = 7\n",
+                   "unknown key 'scratch.home_scratch_days'")
+        self.fails("[thresholds]\nhome_globs = []\n",
+                   "unknown key 'thresholds.home_globs' (it belongs in [scratch])")
+
+    def test_accepted_values_are_emitted(self):
+        text = ('[scratch]\nhome_globs = ["agent-*", "tmp?x", "abc", "agent-*"]\n'
+                'cache_globs = ["wt-[a-z]*"]\n[thresholds]\nhome_scratch_days = 3\n')
+        self.assertEqual(self.scratch(self.load(text)), [
+            ["HOME_SCRATCH_DAYS", "file", "3"],
+            ["HOME_SCRATCH_GLOB", "file", "agent-*"],
+            ["HOME_SCRATCH_GLOB", "file", "tmp?x"],
+            ["HOME_SCRATCH_GLOB", "file", "abc"],
+            ["CACHE_SCRATCH_GLOB", "file", "wt-[a-z]*"]])
+
+    def test_nothing_is_emitted_without_file_values(self):
+        env = {"HOME_SCRATCH_DAYS": "1", "HOME_SCRATCH_GLOB": "x*", "CLEAN_HOME_SCRATCH_DAYS": "1",
+               "CLEAN_SCRATCH_GLOBS": "loom-*"}
+        self.assertEqual(self.scratch(self.load()), [])
+        self.assertEqual(self.scratch(self.load("")), [])
+        self.assertEqual(self.scratch(self.load("", env)), [])
+        self.assertEqual(self.scratch(self.load("[scratch]\nhome_globs = []\n")), [])
+
+    def test_show(self):
+        status, shown, _ = self.run_main("show", env=self.env)
+        self.assertEqual(status, 0)
+        self.assertIn("thresholds.home_scratch_days = 7  (default)", shown)
+        self.assertIn("scratch.home_globs = []  (default: built-in loom-<issue>-... shapes only)", shown)
+        self.assertIn("scratch.cache_globs = []  (default: built-in loom-<issue>-... shapes only)", shown)
+        text = '[scratch]\nhome_globs = ["agent-*"]\n[thresholds]\nhome_scratch_days = 10\n'
+        status, shown, _ = self.run_main("show", "--config", self.write(text), env=self.env)
+        self.assertIn('scratch.home_globs = ["agent-*"]  (file)', shown)
+        self.assertIn("thresholds.home_scratch_days = 10  (file)", shown)
 
 
 if __name__ == "__main__":

@@ -536,5 +536,45 @@ out=$(run "HOME=$F/ret/home" "CLEAN_CONFIG=$F/ret30.toml" -- --show-config 2>&1)
 check "--show-config shows the file value" \
     '[[ "$out" == *"retention.codex_sessions_days = 30  (file)"* ]]'
 
+# 16. Home scratch directories: scratch.home_globs, scratch.cache_globs and
+# thresholds.home_scratch_days come only from the config file. Inherited shell
+# variables of the loader's names change nothing, and an invalid pattern stops
+# the run before anything is cleaned. Section 15's shims, and an lsof that
+# reports no open handles.
+mkdir -p "$F/hs/home/agent-old" "$F/hs/home/loom-9-builder" "$F/hs/bin"
+cp "$F/ret/bin/python3" "$F/ret/bin/git" "$F/hs/bin/"
+printf '#!/bin/sh\nexit 1\n' > "$F/hs/bin/lsof"
+chmod +x "$F/hs/bin/lsof"
+touch -t 200001010000 "$F/hs/home/agent-old" "$F/hs/home/loom-9-builder"
+hs_run() {  # hs_run [VAR=value ...] -- ARGS
+    local vars=()
+    while [ "$1" != -- ]; do vars+=("$1"); shift; done
+    shift
+    out=$(run "HOME=$F/hs/home" "PATH=$F/hs/bin:/usr/bin:/bin" ${vars[@]+"${vars[@]}"} -- "$@" 2>&1)
+    status=$?
+}
+hs_run -- --system-only --check
+check "no config: the built-in shape is previewed, nothing else" \
+    '[ "$status" = 0 ] && [[ "$out" == *"Would remove  [home scratch directory] $F/hs/home/loom-9-builder"* \
+        && "$out" != *agent-old* ]]'
+hs_run HOME_SCRATCH_GLOBS='agent-*' CACHE_SCRATCH_GLOBS='agent-*' HOME_SCRATCH_DAYS=99999 -- --system-only --check
+check "no config: inherited HOME_SCRATCH_* variables change nothing" \
+    '[ "$status" = 0 ] && [[ "$out" == *"idle >7 days"* && "$out" == *"Would remove  [home scratch directory] $F/hs/home/loom-9-builder"* \
+        && "$out" != *agent-old* ]]'
+config hsother "[thresholds]\nlake_days = 3\n"
+hs_run "CLEAN_CONFIG=$F/hsother.toml" HOME_SCRATCH_GLOBS='agent-*' HOME_SCRATCH_DAYS=99999 -- --system-only --check
+check "a file without the keys: inherited variables change nothing" \
+    '[ "$status" = 0 ] && [[ "$out" == *"idle >7 days"* && "$out" != *agent-old* ]]'
+config hsglobs "[scratch]\nhome_globs = [\"agent-*\"]\n[thresholds]\nhome_scratch_days = 30\n"
+hs_run "CLEAN_CONFIG=$F/hsglobs.toml" -- --system-only --check
+check "home_globs and home_scratch_days from the file apply" \
+    '[ "$status" = 0 ] && [[ "$out" == *"idle >30 days"* && "$out" == *"Would remove  [home scratch directory] $F/hs/home/agent-old"* ]]'
+for bad_value in '"*"' '"ag*"' '"a/b*"' '".cache*"'; do
+    config hsbad "[scratch]\nhome_globs = [$bad_value]\n"
+    hs_run "CLEAN_CONFIG=$F/hsbad.toml" -- --system-only
+    check "home_globs = [$bad_value] aborts with exit 2 before any cleanup" \
+        '[ "$status" = 2 ] && [[ "$out" == *"scratch.home_globs entry"* ]] && [ -d "$F/hs/home/loom-9-builder" ]'
+done
+
 if [ "$FAILS" -gt 0 ]; then echo "$FAILS failure(s)"; exit 1; fi
 echo "all config tests passed"
