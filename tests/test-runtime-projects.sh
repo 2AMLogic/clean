@@ -120,6 +120,32 @@ mkdir -p "$PROJECT_DIR/midcli/node_modules/.bin" "$TMP/outside/pkg"
 : > "$TMP/outside/pkg/cli.js"
 ln -s "$TMP/outside/pkg/cli.js" "$PROJECT_DIR/midcli/node_modules/.bin/midcli"
 ln -s "$PROJECT_DIR/midcli/node_modules/.bin/midcli" "$HOME/.local/bin/midcli"
+# More chains through a project's middle hop: a relative middle hop; one hop in
+# each of two projects; a cycle; a chain longer than the 40-hop bound whose
+# first hop is in a project; a hop reached through a symlinked directory; and a
+# middle hop whose final target is gone.
+for p in relmid twoa twob loopcli longcli aliascli dangmid; do
+    mkdir -p "$PROJECT_DIR/$p/bin"
+done
+ln -s "../../../outside/pkg/cli.js" "$PROJECT_DIR/relmid/bin/relmid"
+ln -s "$PROJECT_DIR/relmid/bin/relmid" "$HOME/.local/bin/relmid"
+ln -s "$TMP/outside/pkg/cli.js" "$PROJECT_DIR/twob/bin/twocli"
+ln -s "$PROJECT_DIR/twob/bin/twocli" "$PROJECT_DIR/twoa/bin/twocli"
+ln -s "$PROJECT_DIR/twoa/bin/twocli" "$HOME/.local/bin/twocli"
+ln -s "b" "$PROJECT_DIR/loopcli/bin/a"
+ln -s "a" "$PROJECT_DIR/loopcli/bin/b"
+ln -s "$PROJECT_DIR/loopcli/bin/a" "$HOME/.local/bin/loopcli"
+mkdir -p "$TMP/chain"
+ln -s "$TMP/outside/pkg/cli.js" "$TMP/chain/l45"
+i=44
+while [ "$i" -ge 1 ]; do ln -s "l$((i + 1))" "$TMP/chain/l$i"; i=$((i - 1)); done
+ln -s "$TMP/chain/l1" "$PROJECT_DIR/longcli/bin/longcli"
+ln -s "$PROJECT_DIR/longcli/bin/longcli" "$HOME/.local/bin/longcli"
+ln -s "$PROJECT_DIR/aliascli" "$TMP/alias"
+ln -s "$TMP/outside/pkg/cli.js" "$PROJECT_DIR/aliascli/bin/aliascli"
+ln -s "$TMP/alias/bin/aliascli" "$HOME/.local/bin/aliascli"
+ln -s "$TMP/outside/missing.js" "$PROJECT_DIR/dangmid/bin/dangmid"
+ln -s "$PROJECT_DIR/dangmid/bin/dangmid" "$HOME/.local/bin/dangmid"
 mkdir -p "$PROJECT_DIR/keeper/.loom-local"
 echo '{"clean": {"keepBuildArtifacts": true}}' > "$PROJECT_DIR/keeper/.loom-local/fleet-repo.json"
 CLEAN_KEEP_PROJECTS="envkeep"
@@ -138,6 +164,14 @@ expect "Codex mcp_servers table"                    "$(why codexsrv)"   mcp
 expect "Claude Desktop config"                      "$(why desktopsrv)" mcp
 expect "CLI linked into ~/.local/bin"               "$(why linkedcli)"  linked
 expect "dangling link into a project"               "$(why danglecli)"  linked
+expect "project holding a middle hop of a link chain" "$(why midcli)"   linked
+expect "middle hop with a relative target"          "$(why relmid)"     linked
+expect "hops in two projects: first"                "$(why twoa)"       linked
+expect "hops in two projects: second"               "$(why twob)"       linked
+expect "link cycle inside a project"                "$(why loopcli)"    linked
+expect "chain past the hop bound: first hop"        "$(why longcli)"    linked
+expect "hop reached through a symlinked directory"  "$(why aliascli)"   linked
+expect "middle hop with a dangling final target"    "$(why dangmid)"    linked
 if [ "$case_link" = true ]; then
     expect "link target spelled in another case"    "$(why casecli)"    linked
 else
@@ -181,6 +215,13 @@ expect "no python3: dangling link"                  "$(why danglecli)"  linked
 expect "no python3: relative link target"           "$(why relcli)"     linked
 expect "no python3: chain of links"                 "$(why hopcli)"     linked
 expect "no python3: project holding a middle hop"   "$(why midcli)"     linked
+expect "no python3: relative middle hop"            "$(why relmid)"     linked
+expect "no python3: hops in two projects: first"    "$(why twoa)"       linked
+expect "no python3: hops in two projects: second"   "$(why twob)"       linked
+expect "no python3: link cycle inside a project"    "$(why loopcli)"    linked
+expect "no python3: chain past the hop bound"       "$(why longcli)"    linked
+expect "no python3: hop via a symlinked directory"  "$(why aliascli)"   linked
+expect "no python3: middle hop, dangling target"    "$(why dangmid)"    linked
 if [ "$case_link" = true ]; then
     expect "no python3: link target in another case" "$(why casecli)"   linked
 else
