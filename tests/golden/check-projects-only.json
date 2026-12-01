@@ -1,0 +1,1 @@
+{"check": true, "exit_code": 0, "bytes_freed": 0, "bytes_reclaimable": 16384, "items": [{"status": "would_remove", "path": "<FIXTURE>/projects/example/stale file.pyc", "reason": "stray .pyc", "bytes": 16384}]}

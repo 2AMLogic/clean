@@ -1,0 +1,18 @@
+clean <VERSION>  ·  Dry run (aggressive)
+
+Checking active worktrees
+Project cleanup  (1 workspaces)
+
+Protected runtime projects
+  (none found)
+
+Node.js caches (projects idle >7 days)
+
+  Would remove  [stray .pyc] <FIXTURE>/projects/example/stale file.pyc (16K)
+Gradle build caches
+
+Git maintenance
+
+Disk usage
+  Available: <DISK>
+Potential space savings: 16K
