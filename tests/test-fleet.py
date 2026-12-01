@@ -524,6 +524,210 @@ class Fleet(unittest.TestCase):
             self.assertTrue((r / "vol/pair").is_dir())  # still the parent of registered wt62
             self.assertTrue(ext.is_dir())
 
+    def hidden_data_repo(self):
+        """A repo whose main branch tracks ordinary folders named venv/target."""
+        git, holder = self.closed_issue_repo()
+        for f in ("src/venv/keep.txt", "docs/target/keep.txt"):
+            (self.project / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.project / f).write_text("tracked\n")
+        git(self.project, "add", "src", "docs")
+        git(self.project, "commit", "-q", "-m", "tracked folders")
+        git(self.project, "push", "-q", "origin", "main")
+        (self.project / ".git/info/exclude").write_text(
+            ".env\n*.key\nnotes.md\nnode_modules\ntarget/\n.venv/\n")
+        # Global excludes (core.excludesFile defaults to ~/.config/git/ignore).
+        (self.root / ".config/git").mkdir(parents=True)
+        (self.root / ".config/git/ignore").write_text("global.txt\n")
+
+        def commit(repo, msg):
+            git(repo, "-c", "user.name=F", "-c", "user.email=f@example.test",
+                "commit", "-q", "--allow-empty", "-m", msg)
+        return git, holder, commit
+
+    def nested_repo(self, path, commit):
+        path.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+        (path / "local.txt").write_text("only copy")
+        commit(path, "local-only commit")
+
+    def assert_kept_with_data(self, cases, data, removed=(), held=()):
+        """cases: n -> (worktree, expected fragment of the Kept reason)."""
+        for mode, items in self.run_both():
+            check = mode == ["--check"]
+            status = {i["path"]: (i["status"], i["reason"]) for i in items}
+            for n, (wt, kept) in cases.items():
+                with self.subTest(mode=mode, n=n):
+                    self.assertEqual(status[str(wt)][0], "kept", status[str(wt)])
+                    self.assertIn(kept, status[str(wt)][1])
+                    self.assertTrue(wt.is_dir())
+            for path in data:
+                self.assertTrue(path.exists() or path.is_symlink(), path)
+            for wt, reason in removed:
+                self.assertEqual(status[str(wt)], ("would_remove" if check else "removed", reason))
+                self.assertEqual(wt.exists(), check)
+            for n in held:  # closed-issue branches those worktrees still use
+                self.assertEqual(status[f"{self.project}:feature/issue-{n}"],
+                                 ("kept", f"checked out in worktree {cases[n][0]}"))
+
+    def test_data_git_status_does_not_show_keeps_external_worktree(self):
+        git, holder, commit = self.hidden_data_repo()
+        ext = self.root / "ext"
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "data").write_text("behind a symlink")
+        cases = {  # n: (worktree, Kept reason fragment that names the path)
+            # B1: ignored files inside ordinary tracked folders named venv/target
+            100: (ext / "wt100", "ignored file not regenerable: src/venv/.env"),
+            101: (ext / "wt101", "ignored file not regenerable: docs/target/secret.key"),
+            102: (ext / "wt102", "ignored file not regenerable: src/venv/notes.md"),
+            103: (ext / "wt103", "ignored file not regenerable: src/venv/global.txt"),
+            104: (ext / "wt104", "ignored file not regenerable: node_modules"),
+            # B2: local edits that skip-worktree / assume-unchanged hide
+            110: (ext / "wt110", "skip-worktree file: src/venv/keep.txt"),
+            111: (ext / "wt111", "assume-unchanged file: docs/target/keep.txt"),
+            # B3: nested repositories inside regenerable ignored directories
+            120: (ext / "wt120", "nested repository: node_modules/pkg"),
+            121: (ext / "wt121", "nested repository: .venv/src/editable"),
+            # Audit: state outside the work tree that git status does not show
+            130: (ext / "wt130", "rebase in progress: "),
+            131: (ext / "wt131", "bisect in progress: "),
+            132: (ext / "wt132", "per-worktree ref: refs/worktree/keep"),
+            134: (ext / "wt134", "uncommitted/unpushed"),  # staged only
+        }
+        for n, (wt, _) in cases.items():
+            holder(n, wt)
+        data = []
+        for n, f in ((100, "src/venv/.env"), (101, "docs/target/secret.key"),
+                     (102, "src/venv/notes.md"), (103, "src/venv/global.txt")):
+            (cases[n][0] / f).write_text("only copy")
+            data.append(cases[n][0] / f)
+        (cases[104][0] / "node_modules").symlink_to(outside, target_is_directory=True)
+        data.append(outside / "data")
+        git(cases[110][0], "update-index", "--skip-worktree", "src/venv/keep.txt")
+        git(cases[111][0], "update-index", "--assume-unchanged", "docs/target/keep.txt")
+        for n, f in ((110, "src/venv/keep.txt"), (111, "docs/target/keep.txt")):
+            (cases[n][0] / f).write_text("local edit\n")
+        self.nested_repo(cases[120][0] / "node_modules/pkg", commit)
+        (cases[121][0] / ".venv/src/editable").mkdir(parents=True)
+        (cases[121][0] / ".venv/src/editable/.git").write_text("gitdir: elsewhere\n")
+        data += [cases[120][0] / "node_modules/pkg/local.txt", cases[121][0] / ".venv/src/editable/.git"]
+        wt = cases[130][0]  # stopped at "edit": clean tree, HEAD on a remote
+        subprocess.run(["git", "-C", str(wt), "rebase", "-q", "-i", "HEAD~1"], check=True,
+                       capture_output=True, env=dict(os.environ, GIT_SEQUENCE_EDITOR="sed -i '' s/^pick/edit/"))
+        git(cases[131][0], "bisect", "start")
+        wt = cases[132][0]  # a commit only a per-worktree ref holds
+        commit(wt, "only on refs/worktree/keep")
+        git(wt, "update-ref", "refs/worktree/keep", "HEAD")
+        git(wt, "reset", "-q", "--hard", "HEAD~1")
+        cases[133] = (ext / "wt133", "is on no remote")  # detached HEAD on no ref
+        git(self.project, "worktree", "add", "-q", "--detach", str(cases[133][0]), "main")
+        commit(cases[133][0], "detached, on no ref")
+        (cases[134][0] / "staged.txt").write_text("staged only")
+        git(cases[134][0], "add", "staged.txt")
+        data.append(cases[134][0] / "staged.txt")
+        # Positive: only genuinely ignored artifact directories, no nested repo.
+        ok = ext / "wt140"
+        holder(140, ok)
+        for d in ("node_modules/pkg", "crate/target/debug", ".venv/src/pkg"):
+            (ok / d).mkdir(parents=True)
+            (ok / d / "f").write_text("artifact")
+        self.backdate(ext)
+        # A rebase or bisect detaches HEAD, but the branch stays in use there.
+        self.assert_kept_with_data(cases, data, removed=[(ok, "external worktree")], held=(130, 131))
+        self.assertEqual(git(cases[110][0], "show", ":src/venv/keep.txt"), "tracked\n")
+        self.assertEqual((cases[110][0] / "src/venv/keep.txt").read_text(), "local edit\n")
+
+    def test_shared_bar_protects_managed_worktrees(self):
+        git, holder, commit = self.hidden_data_repo()
+        managed = self.project / ".loom/worktrees"
+        cases = {150: (managed / "agent-150", "skip-worktree file: src/venv/keep.txt"),
+                 151: (managed / "agent-151", "nested repository: node_modules/pkg")}
+        for n, (wt, _) in cases.items():
+            holder(n, wt)
+        git(cases[150][0], "update-index", "--skip-worktree", "src/venv/keep.txt")
+        (cases[150][0] / "src/venv/keep.txt").write_text("local edit\n")
+        self.nested_repo(cases[151][0] / "node_modules/pkg", commit)
+        self.backdate(self.project / ".loom")
+        self.assert_kept_with_data(cases, [cases[150][0] / "src/venv/keep.txt",
+                                           cases[151][0] / "node_modules/pkg/local.txt"])
+
+    def test_unregistered_linked_workspace_child_is_reported_and_kept(self):
+        git, holder = self.closed_issue_repo()
+        sep = self.project.parent / "sepdir"
+        git(self.root, "init", "-q", "--separate-git-dir", str(self.root / "sep.git"), str(sep))
+        (sep / "old file.pyc").write_bytes(b"stale" * 4000)
+        os.utime(sep / "old file.pyc", (1, 1))
+        self.backdate(sep)
+        projects = self.cli("--projects-only", "--check", "--json")
+        self.assertEqual(projects.returncode, 0, projects.stderr)
+        paths = [i["path"] for i in json.loads(projects.stdout)["items"]]
+        self.assertIn(str(sep / "old file.pyc"), paths)  # still a project
+        for mode in (["--check"], []):
+            result = self.cli(*mode, "--worktrees-only", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            status = {i["path"]: (i["status"], i["reason"]) for i in json.loads(result.stdout)["items"]}
+            self.assertEqual(status[str(sep)],
+                             ("kept", "not a registered worktree of a workspace repository"))
+            self.assertTrue((sep / ".git").is_file())
+
+    def test_empty_parents_stop_at_every_workspace_dir(self):
+        git, holder = self.closed_issue_repo()
+        ws2 = self.root / "a/ws2"
+        ws2.mkdir(parents=True)
+        wt = ws2 / "wt160"  # a registered sibling worktree, alone in ws2
+        holder(160, wt)
+        self.backdate(wt)
+        config = self.root / "config.toml"
+        # ws2 first: the workspace dir listed last used to be the only one protected.
+        config.write_text(f'[workspace]\ndirs = ["{ws2}", "{self.project.parent}"]\n')
+        for mode in (["--check"], []):
+            result = self.cli(*mode, "--worktrees-only", "--json", "--config", str(config),
+                              CLEAN_PROJECT_DIR="")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            status = {i["path"]: (i["status"], i["reason"]) for i in json.loads(result.stdout)["items"]}
+            self.assertEqual(status[str(wt)], ("would_remove" if mode else "removed", "external worktree"))
+            self.assertNotIn(str(ws2), status)
+            self.assertTrue(ws2.is_dir())
+
+    def test_worktree_pass_skips_what_the_tmp_pass_evaluated(self):
+        git, holder = self.closed_issue_repo()
+        tmp_root = self.root / "tmproot"
+        stale, hidden = tmp_root / "stale", tmp_root / "hidden"
+        holder(170, stale)
+        holder(171, hidden)
+        (stale / ".env").write_text("SECRET=1")  # the /tmp pass has no ignored check (#44)
+        (hidden / "tracked.txt").write_text("tracked\n")
+        git(hidden, "add", "tracked.txt")
+        git(hidden, "-c", "user.name=F", "-c", "user.email=f@example.test", "commit", "-q", "-m", "t")
+        git(hidden, "push", "-q", "origin", "feature/issue-171")
+        git(hidden, "update-index", "--skip-worktree", "tracked.txt")
+        (hidden / "tracked.txt").write_text("local edit\n")
+        self.backdate(tmp_root)
+        # Keep the system phase inside the fixture: no host scanners or tools.
+        self.stub("python3", 'case "$*" in *system_sweep.py*|*system_report.py*) exit 0;; esac\n'
+                  'exec /usr/bin/python3 "$@"')
+        # PATH is the stub dir plus /usr/bin:/bin: no brew, pnpm, pip, uv, bun,
+        # docker or npm, so those steps are skipped. Refuse to run otherwise.
+        for tool in ("brew", "pnpm", "pip", "uv", "bun", "docker", "npm"):
+            self.assertIsNone(shutil.which(tool, path=self.env["PATH"]), tool)
+        env = {"_CLEAN_TEST_TMP_ROOT": str(tmp_root)}
+        for mode in (["--check"], []):
+            result = self.cli(*mode, "--json", **env)  # whole workspace, all phases
+            self.assertEqual(result.returncode, 0, result.stderr)
+            items = json.loads(result.stdout)["items"]
+            mine = [(i["status"], i["reason"]) for i in items if i["path"] == str(stale)]
+            # One outcome, from the /tmp pass; the worktree pass does not repeat it.
+            self.assertEqual(mine, [("would_remove" if mode else "removed", "stale tmp worktree")])
+            self.assertEqual(stale.exists(), bool(mode))
+            mine = [(i["status"], i["reason"]) for i in items if i["path"] == str(hidden)]
+            self.assertEqual(mine, [("kept", "skip-worktree file: tracked.txt")])
+            self.assertEqual((hidden / "tracked.txt").read_text(), "local edit\n")
+        # Without the /tmp pass, the worktree pass applies the external bar.
+        result = self.cli("--check", "--worktrees-only", "--project", str(self.project), "--json", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = {i["path"]: (i["status"], i["reason"]) for i in json.loads(result.stdout)["items"]}
+        self.assertEqual(status[str(hidden)], ("kept", "skip-worktree file: tracked.txt"))
+
     def test_prunable_records_are_proven_gone_before_pruning(self):
         git, holder = self.closed_issue_repo()
 

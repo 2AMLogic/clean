@@ -47,7 +47,12 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
 3. **Active worktree check** — never touches files inside live git worktrees
    (symlink-safe, so `/tmp` vs `/private/tmp` aliasing can't defeat it)
 4. **WIP check** — never deletes uncommitted/untracked files or commits that no
-   remote ref contains, including on branches with no upstream configured
+   remote ref contains, including on branches with no upstream configured. It
+   also keeps what `git status` never shows: a nested repository anywhere in
+   the tree (even inside an ignored `node_modules`), files flagged
+   `skip-worktree` or `assume-unchanged` (so sparse checkouts are always
+   kept), an in-progress rebase, `am`, merge, cherry-pick, revert or bisect,
+   and per-worktree refs (`refs/worktree/*`, `refs/bisect/*`)
 5. **GitHub issue check** — only cleans issue worktrees/branches for CLOSED issues
 6. **Tool-native commands** — uses `cargo clean`, `uv cache prune`, etc. over `rm -rf`;
    registered worktrees are removed via `git worktree remove` (no `--force`, no
@@ -66,10 +71,15 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
    git-ignored files, which the WIP check cannot see. A worktree outside
    `.loom/worktrees` and `.claude/worktrees` may be one a person made, whose
    ignored `.env` or data file is the only copy, so it is kept unless every
-   ignored path lies inside a directory named `node_modules`, `target`,
-   `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`,
-   `.next`, `.lake` or `.gradle`. An ignored *file* with one of those names does
-   not count. The `Kept` line names the first other ignored path
+   ignored path git reports is either a directory git reports as ignored
+   *itself* whose name is exactly one of `node_modules`, `target`, `.venv`,
+   `venv`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`,
+   `.next`, `.lake` or `.gradle`, or a path inside a directory with such a name
+   that holds no tracked file at all. An ignored file inside an ordinary
+   tracked folder that happens to be called `venv` or `target`, an ignored
+   *file* (or symlink) with one of those names, and anything ignored by a
+   global or `.git/info/exclude` pattern elsewhere all keep the worktree. The
+   `Kept` line names the first such path
 10. **Unmounted volumes** — git calls a worktree "prunable" when its directory
     is missing, and cannot tell a deleted directory from a disconnected disk.
     A repo's records are pruned only when every missing path is proven gone:
