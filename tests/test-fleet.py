@@ -992,6 +992,115 @@ class Fleet(unittest.TestCase):
         kept = {n: (ext / f"wt{n}", reason) for n, (reason, _, _) in cases.items()}
         self.assert_kept_with_data(kept, data, removed=[(ok, "external worktree")])
 
+    def test_tool_caches_that_ignore_themselves_are_regenerable(self):
+        git, holder = self.closed_issue_repo()
+        (self.project / ".git/info/exclude").write_text(
+            ".env\n.benchmarks/\ndist/\nbuild/\n.wrangler/\n.coverage\nbundle-stats.json\n")
+        ext = self.root / "ext"
+        tag = "Signature: 8a477f597d28d172789f06886806bc55\n# created by the tool\n"
+
+        def ign(path):
+            return f"ignored file not regenerable: {path}"
+
+        def cache(wt, d, gitignore="# Automatically created by the tool\n*\n", cachedir=tag,
+                  entries=("0.14.10/data",)):
+            (wt / d).mkdir(parents=True, exist_ok=True)
+            (wt / d / ".gitignore").write_text(gitignore)
+            if cachedir is not None:
+                (wt / d / "CACHEDIR.TAG").write_text(cachedir)
+            for e in entries:
+                (wt / d / e).parent.mkdir(parents=True, exist_ok=True)
+                (wt / d / e).write_text("cache")
+
+        removed = {n: ext / f"wt{n}" for n in (180, 181, 182, 183, 184, 185)}
+        for n, wt in removed.items():
+            holder(n, wt)
+        # As each tool writes it (checked against mypy, ruff and pytest).
+        cache(removed[180], ".mypy_cache", "# Automatically created by mypy\n*\n",
+              entries=("3.14/a.data.json",))
+        cache(removed[181], ".ruff_cache", "# Automatically created by ruff.\n*\n",
+              "Signature: 8a477f597d28d172789f06886806bc55")  # ruff: no newline
+        cache(removed[182], ".pytest_cache", "# Created by pytest automatically.\n*\n",
+              entries=("README.md", "v/cache/nodeids"))
+        for d in (".mypy_cache", ".ruff_cache", ".pytest_cache", "web/.ruff_cache"):
+            cache(removed[183], d)
+        cache(removed[184], "a/b/.mypy_cache", "\n# comment\n\n*\n# another\n")
+        (removed[184] / ".benchmarks/Darwin-CPython-3.14").mkdir(parents=True)
+        (removed[184] / ".benchmarks/Darwin-CPython-3.14/0001_run.json").write_text("{}")
+        (removed[185] / ".benchmarks/x").mkdir(parents=True)
+        (removed[185] / ".benchmarks/x/0001.json").write_text("{}")
+
+        cases = {  # n: (Kept reason, own .gitignore or None, files) for ext/wt<n>
+            190: ("uncommitted/unpushed", None, (".mypy_cache/keep.txt",)),  # "!keep.txt"
+            191: (ign(".mypy_cache/.gitignore"), None, ()),   # another pattern
+            192: (ign(".ruff_cache/.gitignore"), None, ()),   # no CACHEDIR.TAG
+            193: (ign(".ruff_cache/.gitignore"), None, ()),   # empty CACHEDIR.TAG
+            194: (ign(".ruff_cache/.gitignore"), None, ()),   # wrong signature
+            195: ("uncommitted/unpushed", None, ()),  # a symlink to a cache is untracked
+            196: (ign("cfg/.mypy_cache/"), "cfg/\n", ()),      # under an ignored dir
+            197: (ign(".venv/.gitignore"), None, ()),         # not a cache name
+            198: (ign("foo_cache/.gitignore"), None, ()),     # not a cache name
+            199: (ign(".env"), None, (".env",)),              # real data beside it
+            200: (ign(".mypy_cache/.gitignore"), None, ()),   # holds a tracked file
+            # git does not read a symlinked .gitignore, so the cache is untracked.
+            201: ("uncommitted/unpushed", None, ()),
+            # Deliberately not regenerable: hand-made files, local state, reports.
+            202: (ign("dist/"), None, ("dist/index.html",)),
+            203: (ign("web/build/"), None, ("web/build/app.js",)),
+            204: (ign(".wrangler/"), None, (".wrangler/state/v3/d1/db.sqlite",)),
+            205: (ign(".coverage"), None, (".coverage",)),
+            206: (ign("web/bundle-stats.json"), None, ("web/bundle-stats.json",)),
+            # .benchmarks only as a directory a pattern names.
+            207: (ign(".benchmarks"), ".benchmarks\n", (".benchmarks",)),
+            208: (ign(".benchmarks/run.json"), "!.benchmarks/\n*.json\n", (".benchmarks/run.json",)),
+        }
+        data = []
+        for n, (_, gitignore, files) in cases.items():
+            wt = ext / f"wt{n}"
+            holder(n, wt)
+            if gitignore is not None:  # this branch's own rules, on its remote
+                (wt / ".gitignore").write_text(gitignore)
+                git(wt, "add", "-f", ".gitignore")
+                if n == 196:
+                    (wt / "cfg").mkdir()
+                    (wt / "cfg/example.yml").write_text("tracked inside an ignored directory")
+                    git(wt, "add", "-f", "cfg/example.yml")
+                git(wt, "commit", "-q", "-m", "own ignore rules")
+                git(wt, "push", "-q", "origin", f"feature/issue-{n}")
+            for f in files:
+                (wt / f).parent.mkdir(parents=True, exist_ok=True)
+                (wt / f).write_text("only copy")
+                data.append(wt / f)
+        cache(ext / "wt190", ".mypy_cache", "*\n!keep.txt\n")
+        cache(ext / "wt191", ".mypy_cache", "*\n*.key\n", entries=("deploy.key",))
+        data.append(ext / "wt191/.mypy_cache/deploy.key")
+        cache(ext / "wt192", ".ruff_cache", cachedir=None)
+        cache(ext / "wt193", ".ruff_cache", cachedir="")
+        cache(ext / "wt194", ".ruff_cache", cachedir="Signature: 0000\n")
+        outside = self.root / "outside"
+        cache(outside, ".mypy_cache", entries=("notes",))
+        (ext / "wt195/.mypy_cache").symlink_to(outside / ".mypy_cache", target_is_directory=True)
+        data.append(outside / ".mypy_cache/notes")
+        cache(ext / "wt196", "cfg/.mypy_cache")
+        cache(ext / "wt197", ".venv", "*\n", entries=("lib/site.py",))  # as uv writes it
+        cache(ext / "wt198", "foo_cache", entries=("notes",))
+        cache(ext / "wt199", ".pytest_cache")
+        for n in (197, 198):
+            data.append(ext / f"wt{n}" / {197: ".venv/lib/site.py", 198: "foo_cache/notes"}[n])
+        cache(ext / "wt200", ".mypy_cache")
+        (ext / "wt200/.mypy_cache/notes.txt").write_text("committed")
+        git(ext / "wt200", "add", "-f", ".mypy_cache/notes.txt")
+        git(ext / "wt200", "commit", "-q", "-m", "notes in a cache directory")
+        git(ext / "wt200", "push", "-q", "origin", "feature/issue-200")
+        cache(ext / "wt201", ".pytest_cache")
+        (ext / "wt201/.pytest_cache/.gitignore").unlink()
+        (outside / "gitignore").write_text("*\n")
+        (ext / "wt201/.pytest_cache/.gitignore").symlink_to(outside / "gitignore")
+        self.backdate(ext, outside)
+        kept = {n: (ext / f"wt{n}", reason) for n, (reason, _, _) in cases.items()}
+        self.assert_kept_with_data(kept, data,
+                                   removed=[(wt, "external worktree") for wt in removed.values()])
+
     def test_prunable_records_are_proven_gone_before_pruning(self):
         git, holder = self.closed_issue_repo()
 

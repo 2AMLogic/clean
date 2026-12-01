@@ -22,7 +22,8 @@
 #      clean.keepBuildArtifacts says is run in place keeps all its artifacts
 #   9. Worktrees outside the managed roots — kept if any git-ignored path is
 #      not a regenerable artifact (REGENERABLE_IGNORED_DIRS, strict rule in
-#      ignored_path_regenerable); every worktree also keeps nested repos,
+#      ignored_path_regenerable, or an entry of a tool cache that ignores
+#      itself, self_ignored_cache_entry); every worktree also keeps nested repos,
 #      skip-worktree/assume-unchanged edits and in-progress operations
 #  10. Unmounted volumes — a missing worktree's record is pruned only when its
 #      directory is provably gone, not on a disk that is merely disconnected
@@ -68,9 +69,15 @@ LAKE_AGE_DAYS=${CLEAN_LAKE_AGE_DAYS:-7}
 # (see ignored_path_regenerable). A .venv ignored only by its own "*"
 # .gitignore, or a __pycache__/ only by "*.pyc", therefore keeps its worktree.
 # Generic names like build/ and dist/ are deliberately absent: a hand-made
-# file inside an ignored directory is invisible to git status.
+# file inside an ignored directory is invisible to git status. So are
+# .wrangler (it can hold local D1/KV data) and ignored files such as .coverage.
 readonly REGENERABLE_IGNORED_DIRS=(node_modules target .venv venv __pycache__ .pytest_cache
-    .ruff_cache .mypy_cache .next .lake .gradle)
+    .ruff_cache .mypy_cache .next .lake .gradle .benchmarks)
+# Tool caches that ignore themselves: the tool writes a .gitignore of "*" and
+# a CACHEDIR.TAG into the directory, so git lists each entry in it rather than
+# the directory. Only these names get that rule (self_ignored_cache_entry);
+# a .venv with uv's own "*" .gitignore still keeps its worktree.
+readonly SELF_IGNORED_CACHE_DIRS=(.mypy_cache .ruff_cache .pytest_cache)
 SHARED_CARGO_SUMMARY=""
 CHECK_MODE=false
 AGGRESSIVE_MODE=false
@@ -144,7 +151,11 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Outside .loom/worktrees and .claude/worktrees, also only if every ignored"
     echo "    path is a directory that an ignore pattern matches itself, named:"
     echo "${REGENERABLE_IGNORED_DIRS[*]}" | fold -s -w 66 | sed 's/ *$//; s/^/      /'
-    echo "    then the parent directories that removal emptied (rmdir only)"
+    echo "    or is in a tool cache that ignores itself, named:"
+    echo "      ${SELF_IGNORED_CACHE_DIRS[*]}"
+    echo "    (its .gitignore is only \"*\" and it has the tool's CACHEDIR.TAG);"
+    echo "    dist, build, .wrangler and ignored files such as .coverage keep it."
+    echo "    Then the parent directories that removal emptied (rmdir only)"
     echo "  • Feature branches for closed issues (feature/issue-*)"
     echo "  • Loom tmux sessions (loom-*)"
     echo ""
@@ -951,6 +962,48 @@ loom_marker() {
     [ "$line" = "# Loom-managed worktree marker" ]
 }
 
+# Succeeds when ignored record $2 of worktree $1 is a direct entry (.gitignore,
+# CACHEDIR.TAG, README.md, a version directory) of a tool cache that ignores
+# itself: a real directory, not a symlink, named exactly as in
+# SELF_IGNORED_CACHE_DIRS, holding no tracked file and not inside an ignored
+# directory, whose own .gitignore is a small regular file of nothing but "*",
+# blank lines and comments, and whose CACHEDIR.TAG is a regular file starting
+# with the cache-directory-tag signature (https://bford.info/cachedir/). mypy,
+# ruff and pytest write both files. Any other .gitignore line, a negation in
+# particular, keeps the worktree.
+self_ignored_cache_entry() {
+    local wt="$1" path dir name ok=false line star=false size tracked rc=0
+    path=${2%/}
+    case "$path" in */*) ;; *) return 1 ;; esac
+    dir=${path%/*}
+    [ -n "$dir" ] && [ -n "${path##*/}" ] || return 1
+    for name in "${SELF_IGNORED_CACHE_DIRS[@]}"; do
+        [ "${dir##*/}" != "$name" ] || ok=true
+    done
+    $ok || return 1
+    [ -d "$wt/$dir" ] && [ ! -L "$wt/$dir" ] || return 1
+    [ -f "$wt/$dir/.gitignore" ] && [ ! -L "$wt/$dir/.gitignore" ] || return 1
+    size=$(wc -c < "$wt/$dir/.gitignore" 2>/dev/null) || return 1
+    [ "$size" -le 1024 ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            '*') star=true ;;
+            '' | '#'*) ;;
+            *) return 1 ;;
+        esac
+    done < "$wt/$dir/.gitignore" || return 1
+    $star || return 1
+    [ -f "$wt/$dir/CACHEDIR.TAG" ] && [ ! -L "$wt/$dir/CACHEDIR.TAG" ] || return 1
+    line=""
+    IFS= read -r line < "$wt/$dir/CACHEDIR.TAG" 2>/dev/null || [ -n "$line" ] || return 1
+    case "$line" in "Signature: 8a477f597d28d172789f06886806bc55"*) ;; *) return 1 ;; esac
+    tracked=$(git --literal-pathspecs -C "$wt" ls-files -- "$dir" 2>/dev/null) || return 1
+    [ -z "$tracked" ] || return 1
+    case "$dir" in */*) ;; *) return 0 ;; esac
+    git -C "$wt" check-ignore -q --no-index -- "./${dir%/*}" 2>/dev/null || rc=$?
+    [ "$rc" -eq 1 ]   # 0: parent ignored; above 1: git failed. Both keep.
+}
+
 # Prints why worktree $1 holds git-ignored content that may be the only copy
 # and succeeds; fails, printing nothing, when every ignored path is regenerable.
 # Matching mode lists an ignored directory once only when a pattern matches the
@@ -968,6 +1021,7 @@ unrecoverable_ignored_reason() {
             '!! '*)
                 ! ignored_path_regenerable "$1" "${rec#!! }" || continue
                 ! loom_marker "$1" "${rec#!! }" || continue
+                ! self_ignored_cache_entry "$1" "${rec#!! }" || continue
                 rec="ignored file not regenerable: ${rec#!! }" ;;
             *) rec="uncommitted changes" ;;
         esac

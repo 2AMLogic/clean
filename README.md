@@ -77,22 +77,34 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
    `.git/info/exclude` or `core.excludesFile`), is a real directory and not a
    symlink, and is named exactly `node_modules`, `target`, `.venv`, `venv`,
    `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.next`,
-   `.lake` or `.gradle`, and does not sit inside another ignored directory
-   (inside an ignored `config/` that holds a committed file, git reports a
-   hand-made `config/venv/` as its own record although no pattern names it).
-   The marker file Loom writes into its own worktrees (`.loom-managed` at
-   the worktree root, starting with Loom's header line) is also let through.
+   `.lake`, `.gradle` or `.benchmarks`, and does not sit inside another
+   ignored directory (inside an ignored `config/` that holds a committed file,
+   git reports a hand-made `config/venv/` as its own record although no
+   pattern names it). The marker file Loom writes into its own worktrees
+   (`.loom-managed` at the worktree root, starting with Loom's header line)
+   is also let through. So are the entries of a `.mypy_cache`, `.ruff_cache`
+   or `.pytest_cache` that ignores itself, as these tools make it: no pattern
+   names the directory, so git reports each entry in it (`.gitignore`,
+   `CACHEDIR.TAG`, a version directory). Such a cache counts only when it is
+   a real directory holding no committed file and not inside an ignored
+   directory, its own `.gitignore` holds nothing but `*`, blank lines and
+   comments (a negation such as `!keep.txt` keeps the worktree), and its
+   `CACHEDIR.TAG` starts with the
+   [cache directory tag](https://bford.info/cachedir/) signature.
    Any other ignored path keeps the worktree, and the
    `Kept` line names the first one: an ignored file, including one inside a
    `venv/` (`venv/.env` under `.env`, or under a whitelist-style `*` / `!*/`
    `.gitignore`), and a directory with any other name. Two cases keep more
-   than strictly needed: a build directory ignored only from inside itself (a
-   `.venv` whose only rule is its own `.gitignore` containing `*`), and a
+   than strictly needed: any other directory ignored only from inside itself
+   (a `.venv` whose only rule is its own `.gitignore` containing `*`), and a
    `__pycache__/` matched only by a `*.pyc` pattern. By design, a hand-made
    file inside a directory that a pattern does match (a root `node_modules/`
    or `/target`, or a broad `*` that also matches `venv` itself) goes with the
-   worktree, which is why `build` and `dist` are not on the list. A linked
-   worktree directly under `/private/tmp` gets the same check
+   worktree, which is why `build` and `dist` are not on the list. `.wrangler`
+   is not either, because it can hold local D1/KV data, and ignored files
+   such as `.coverage` or `bundle-stats.json` keep the worktree like any
+   other ignored file. A linked worktree directly under `/private/tmp` gets
+   the same check
 10. **Unmounted volumes** — git calls a worktree "prunable" when its directory
     is missing, and cannot tell a deleted directory from a disconnected disk.
     A repo's records are pruned only when every missing path is proven gone:
