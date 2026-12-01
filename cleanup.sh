@@ -1101,15 +1101,36 @@ discover_runtime_projects() {
         if [ "$have_py" = true ]; then
             candidates+="$(python3 -B - "$bindir" "${PROJECTS[@]}" <<'PYLINKS'
 import os, sys
-projects = set(sys.argv[2:])
+# A link target may spell its project differently from the selected path
+# (another case, or through /System/Volumes/Data), so compare the directories
+# themselves (device and inode) and report the project under its selected
+# spelling, which is what the caller matches. Same text still counts.
+names = set(sys.argv[2:])
+projects, seen = {}, {}
+for name in sys.argv[2:]:
+    try:
+        st = os.stat(name)
+    except OSError:
+        continue
+    projects.setdefault((st.st_dev, st.st_ino), name)
+def project(path):
+    if path in names:
+        return path
+    if path not in seen:
+        try:
+            st = os.stat(path)
+            seen[path] = projects.get((st.st_dev, st.st_ino))
+        except OSError:
+            seen[path] = None
+    return seen[path]
 with os.scandir(sys.argv[1]) as entries:
     for link in entries:
         if link.is_symlink():
-            target = os.path.realpath(link.path)
-            parent = target
+            parent = os.path.realpath(link.path)
             while parent != "/":
-                if parent in projects:
-                    print("linked\t" + target)
+                found = project(parent)
+                if found:
+                    print("linked\t" + found)
                     break
                 parent = os.path.dirname(parent)
 PYLINKS

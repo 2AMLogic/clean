@@ -21,7 +21,8 @@ eval "$(sed -n '/^RUNTIME_PROJECTS=""/,/^# Remove or report removal/p' "$HERE/cl
 HOME="$TMP/home"
 PROJECT_DIR="$TMP/GitHub"
 mkdir -p "$HOME/.codex" "$HOME/.local/bin" "$PROJECT_DIR"
-for p in squad loomish codexsrv desktopsrv linkedcli keeper envkeep plain trusted relsrv; do
+for p in squad loomish codexsrv desktopsrv linkedcli keeper envkeep plain trusted relsrv \
+         casecli firmcli danglecli; do
     mkdir -p "$PROJECT_DIR/$p/node_modules" "$PROJECT_DIR/$p/dist"
 done
 R="$(cd "$PROJECT_DIR" && pwd -P)"
@@ -54,6 +55,24 @@ cat > "$HOME/Library/Application Support/Claude/claude_desktop_config.json" <<JS
 {"mcpServers": {"d": {"command": "$R/desktopsrv/dist/server"}}}
 JSON
 ln -s "$PROJECT_DIR/linkedcli/dist/cli.js" "$HOME/.local/bin/linkedcli"
+# Links whose target spells the project directory differently: another case,
+# and the /System/Volumes/Data spelling of the same volume. Neither can be
+# built on a filesystem that lacks the feature, so each is skipped there.
+: > "$PROJECT_DIR/casecli/dist/cli.js"
+: > "$PROJECT_DIR/firmcli/dist/cli.js"
+CASE_VARIANT="$(dirname "$R")/$(basename "$R" | tr '[:lower:]' '[:upper:]')/CASECLI"
+case_link=false
+if [ "$CASE_VARIANT" != "$R/casecli" ] && [ "$CASE_VARIANT" -ef "$R/casecli" ]; then
+    case_link=true
+    ln -s "$CASE_VARIANT/dist/cli.js" "$HOME/.local/bin/casecli"
+fi
+firm_link=false
+if [ "/System/Volumes/Data$R/firmcli" -ef "$R/firmcli" ]; then
+    firm_link=true
+    ln -s "/System/Volumes/Data$R/firmcli/dist/cli.js" "$HOME/.local/bin/firmcli"
+fi
+# A link whose target file is gone still names its project.
+ln -s "$PROJECT_DIR/danglecli/dist/missing.js" "$HOME/.local/bin/danglecli"
 mkdir -p "$PROJECT_DIR/keeper/.loom-local"
 echo '{"clean": {"keepBuildArtifacts": true}}' > "$PROJECT_DIR/keeper/.loom-local/fleet-repo.json"
 CLEAN_KEEP_PROJECTS="envkeep"
@@ -71,6 +90,17 @@ expect "per-project server resolves vs its project" "$(why relsrv)"     mcp
 expect "Codex mcp_servers table"                    "$(why codexsrv)"   mcp
 expect "Claude Desktop config"                      "$(why desktopsrv)" mcp
 expect "CLI linked into ~/.local/bin"               "$(why linkedcli)"  linked
+expect "dangling link into a project"               "$(why danglecli)"  linked
+if [ "$case_link" = true ]; then
+    expect "link target spelled in another case"    "$(why casecli)"    linked
+else
+    echo "skip  link target spelled in another case: case-sensitive filesystem"
+fi
+if [ "$firm_link" = true ]; then
+    expect "link target spelled via the data volume" "$(why firmcli)"   linked
+else
+    echo "skip  link target spelled via the data volume: no firmlinked data volume"
+fi
 expect "Loom keepBuildArtifacts"                    "$(why keeper)"     keepBuildArtifacts
 expect "CLEAN_KEEP_PROJECTS"                        "$(why envkeep)"    CLEAN_KEEP_PROJECTS
 expect "a trusted/opened project is not a runtime"  "$(why trusted)"    -
