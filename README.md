@@ -50,12 +50,7 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
 4. **WIP check** — never deletes uncommitted/untracked files or commits that no
    remote ref contains, including on branches with no upstream configured. It
    also keeps what `git status` never shows: a nested repository anywhere in
-   the tree (even inside an ignored `node_modules`; a dependency checkout
-   that Lake or SwiftPM cloned to `.lake/packages/<dep>` or
-   `.build/checkouts/<dep>` passes only when the same WIP check finds
-   nothing in it, and the `Kept` line names it otherwise; in such a checkout
-   a commit that a tag contains counts as being on the remote, because these
-   tools fetch upstream tags that sit on no branch), files flagged
+   the tree (even inside an ignored `node_modules`), files flagged
    `skip-worktree` or `assume-unchanged` (so sparse checkouts are always
    kept), an in-progress rebase, `am`, merge, cherry-pick, revert or bisect,
    and per-worktree refs (`refs/worktree/*`, `refs/bisect/*`)
@@ -294,6 +289,18 @@ In a primary git checkout, the project pass also recognizes idle local Cargo tar
 and Python virtual environments by their Cargo cache tag or `pyvenv.cfg`. Linked
 checkouts keep their local Cargo and venv output. These build passes check for
 tracked or non-ignored work, nested repositories and mounted filesystems.
+
+One kind of nested repository does not keep its worktree: a dependency that
+Lake cloned to `.lake/packages/<dep>`, when the same WIP check finds nothing
+in it. Otherwise no worktree of a Lean project could ever be cleaned. The
+checkout must be a clone of its own (a real `.git` directory) whose remotes
+all point off this machine, and the `Kept` line names it when it fails, for
+example `nested repository: .lake/packages/mathlib (uncommitted/unpushed)`.
+In such a checkout a commit that any tag contains counts as being on the
+remote, because Lake fetches upstream tags that sit on no branch; a tag you
+made there by hand therefore protects nothing. SwiftPM's
+`.build/checkouts/<dep>` always keeps its worktree, because its `origin` is
+a mirror inside the same `.build` directory.
 
 Config-file discovery uses Python’s TOML reader or `tomli`, including the copy
 shipped with the macOS developer tools’ Python 3.9.

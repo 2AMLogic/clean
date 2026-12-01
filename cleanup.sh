@@ -137,8 +137,9 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Other stale worktrees — only if idle >$WORKTREE_AGE_DAYS days (recursive — activity"
     echo "    anywhere in the tree counts), clean, fully on a remote (unpushed commits"
     echo "    kept even with no upstream configured), and no live process"
-    echo "  • Never with a nested repository (a Lake or SwiftPM dependency checkout"
-    echo "    counts only when it holds local work), skip-worktree/assume-unchanged files,"
+    echo "  • Never with a nested repository (a Lake dependency checkout in"
+    echo "    .lake/packages counts only when it holds local work), skip-worktree/"
+    echo "    assume-unchanged files,"
     echo "    an in-progress rebase/merge/cherry-pick/bisect or per-worktree refs"
     echo "  • Outside .loom/worktrees and .claude/worktrees, also only if every ignored"
     echo "    path is a directory that an ignore pattern matches itself, named:"
@@ -444,14 +445,15 @@ has_recent_activity_hours() {
 
 source "$SCRIPT_DIR/scripts/build-artifacts.sh"
 
-# Succeeds when relative path $1 is where a build tool clones a dependency:
-# Lake's .lake/packages/<dep> or SwiftPM's .build/checkouts/<dep>, at the top
-# of the tree or below any directory.
+# Succeeds when relative path $1 is where Lake clones a dependency:
+# .lake/packages/<dep>, at the top of the tree or below any directory.
+# SwiftPM's .build/checkouts/<dep> is deliberately not one: its origin is a
+# bare mirror inside the same .build, so "pushed" there proves nothing.
 dependency_checkout() {
     local parent="${1%/*}"
     [ "$parent" != "$1" ] || return 1
     case "/$parent" in
-        */.lake/packages|*/.build/checkouts) return 0 ;;
+        */.lake/packages) return 0 ;;
     esac
     return 1
 }
@@ -469,10 +471,15 @@ dependency_checkout() {
 # revert or bisect, and per-worktree refs. Any probe that fails counts as
 # work. Non-git dirs count as work so callers preserve them. Runs in a
 # subshell (pipefail stays local).
-# With $2 = dependency ($1 is a dependency checkout), a commit that a tag
-# contains also counts as being on the remote: build tools fetch every
-# upstream tag, and many (nightly and release tags) sit on no remote branch.
-# A tag someone made by hand on a local-only commit there is not protected.
+# With $2 = dependency ($1 is a dependency checkout), a commit that any tag
+# contains also counts as being on the remote: Lake fetches every upstream
+# tag, and many (nightly and release tags) sit on no remote branch. Nothing
+# reachable from a tag is protected there, including a tag made by hand.
+# In return the checkout must be a clone of its own with a remote elsewhere:
+# its .git is a real directory that git resolves to (a .git file, or a .git
+# git does not recognise, would have the probes below judge another
+# repository or skip the full-clone checks), and every remote URL points
+# off this machine (a local path may lie inside the tree being removed).
 unpushed_reason() (
     set -o pipefail
     wt="$1"
@@ -482,6 +489,31 @@ unpushed_reason() (
 
     if ! git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
         echo "$generic"; exit 0
+    fi
+    if [ -n "$also_on_remote" ]; then
+        if [ ! -d "$wt/.git" ] || [ -L "$wt/.git" ] \
+           || ! own=$(cd "$wt/.git" 2>/dev/null && pwd -P) \
+           || ! resolved=$(cd "$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" 2>/dev/null && pwd -P) \
+           || [ "$resolved" != "$own" ]; then
+            echo "not a clone of its own"; exit 0
+        fi
+        if ! names=$(git -C "$wt" remote) || [ -z "$names" ]; then
+            echo "no remote"; exit 0
+        fi
+        while IFS= read -r name; do
+            if ! urls=$(git -C "$wt" remote get-url --all "$name") || [ -z "$urls" ] \
+               || ! pushurls=$(git -C "$wt" remote get-url --push --all "$name"); then
+                echo "could not read remote $name"; exit 0
+            fi
+            while IFS= read -r url; do
+                case "$url" in
+                    ""|/*|.*|~*|file:*|*' '*)
+                        echo "remote $name is a local path"; exit 0 ;;
+                    *://?*|*@*:*) ;;
+                    *)  echo "remote $name is a local path"; exit 0 ;;
+                esac
+            done <<< "$urls"$'\n'"$pushurls"
+        done <<< "$names"
     fi
 
     if [ -d "$wt/.git" ]; then

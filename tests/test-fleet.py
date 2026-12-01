@@ -568,23 +568,21 @@ class Fleet(unittest.TestCase):
         git(seed, "tag", "nightly-1")
         git(seed, "push", "-q", "origin", "nightly-1")
 
-        def dep(path):
+        def dep(path, url="https://example.invalid/dep.git"):
             git(self.root, "clone", "-q", str(upstream), str(path))
+            git(path, "remote", "set-url", "origin", url)  # as Lake records it
             for key, value in (("gc.auto", "0"), ("maintenance.auto", "false")):
                 git(path, "config", key, value)
             return path
 
         managed, ext = self.project / ".loom/worktrees", self.root / "ext"
-        removed = [(managed / "agent-300", "worktree"), (managed / "agent-301", "worktree"),
-                   (ext / "wt302", "external worktree")]
+        removed = [(managed / "agent-300", "worktree"), (ext / "wt302", "external worktree")]
         holder(300, removed[0][0])
         d = dep(removed[0][0] / ".lake/packages/mathlib")
         (d / ".git/info/exclude").write_text(".lake/\n")
         dep(removed[0][0] / ".lake/packages/mathlib/.lake/packages/batteries")
-        holder(301, removed[1][0])
-        dep(removed[1][0] / "ios/.build/checkouts/swift-log")
-        holder(302, removed[2][0])
-        d = dep(removed[2][0] / "proofs/.lake/packages/mathlib")
+        holder(302, removed[1][0])
+        d = dep(removed[1][0] / "proofs/.lake/packages/mathlib")
         git(d, "checkout", "-q", "nightly-1")  # detached at the tag-only commit
 
         def nested(path, why=""):
@@ -596,7 +594,17 @@ class Fleet(unittest.TestCase):
             311: (managed / "agent-311", nested(".lake/packages/mathlib", wip)),   # edited file
             312: (managed / "agent-312", nested(".lake/packages/mathlib", wip)),   # untracked file
             313: (managed / "agent-313", nested(".lake/packages/mathlib", wip)),   # stash
-            314: (ext / "wt314", nested(".build/checkouts/swift-log", wip)),       # local branch
+            314: (ext / "wt314", nested(".lake/packages/mathlib", wip)),           # local branch
+            # SwiftPM: origin is a mirror inside the same .build directory.
+            301: (managed / "agent-301", nested("ios/.build/checkouts/swift-log")),
+            # A remote on this machine may lie inside the tree being removed.
+            321: (managed / "agent-321", nested(".lake/packages/mathlib", " (remote origin is a local path)")),
+            322: (managed / "agent-322", nested(".lake/packages/mathlib", " (remote origin is a local path)")),
+            323: (managed / "agent-323", nested(".lake/packages/mathlib", " (no remote)")),
+            # .git is a file: refs and stash live elsewhere, here inside the host.
+            324: (managed / "agent-324", nested(".lake/packages/mathlib", " (not a clone of its own)")),
+            # A .git that git does not recognise would be judged as its host.
+            325: (managed / "agent-325", nested(".lake/packages/mathlib", " (not a clone of its own)")),
             # The same tag-only clone anywhere else is an ordinary nested repo.
             320: (managed / "agent-320", nested("tools/mathlib")),
             # Not a dependency checkout: one level off, or another directory.
@@ -624,7 +632,28 @@ class Fleet(unittest.TestCase):
         d = dep(cases[313][0] / ".lake/packages/mathlib")
         (d / "lib.lean").write_text("stashed, only copy")
         git(d, "-c", "user.name=F", "-c", "user.email=f@example.test", "stash", "-q")
-        d = dep(cases[314][0] / ".build/checkouts/swift-log")
+        dep(cases[301][0] / "ios/.build/checkouts/swift-log")
+        dep(cases[321][0] / ".lake/packages/mathlib", url=str(upstream))
+        d = dep(cases[322][0] / ".lake/packages/mathlib")
+        git(d, "remote", "set-url", "--push", "origin", f"file://{upstream}")
+        d = dep(cases[323][0] / ".lake/packages/mathlib")
+        git(d, "tag", "kept-by-tag")
+        git(d, "remote", "remove", "origin")
+        d = cases[324][0] / ".lake/packages/mathlib"
+        d.parent.mkdir(parents=True)
+        (cases[324][0] / ".lake/store").mkdir()
+        git(self.root, "clone", "-q", "--separate-git-dir",
+            str(cases[324][0] / ".lake/store/mathlib.git"), str(upstream), str(d))
+        git(d, "remote", "set-url", "origin", "https://example.invalid/dep.git")
+        (d / "lib.lean").write_text("stashed, only copy")
+        git(d, "-c", "user.name=F", "-c", "user.email=f@example.test", "stash", "-q")
+        d = dep(cases[325][0] / ".lake/packages/mathlib")
+        (d / "local.lean").write_text("only copy")
+        git(d, "add", "local.lean")
+        commit(d, "local-only commit")
+        (d / ".git/HEAD").write_text("")
+        data.append(d / ".git/objects")
+        d = dep(cases[314][0] / ".lake/packages/mathlib")
         git(d, "checkout", "-q", "-b", "wip")
         (d / "wip.swift").write_text("only copy")
         git(d, "add", "wip.swift")
