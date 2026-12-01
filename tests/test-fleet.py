@@ -1320,6 +1320,235 @@ class Fleet(unittest.TestCase):
             self.assertNotIn(status.get(str(orphan), ("kept",))[0], ("would_remove", "removed"))
             self.assertTrue(orphan.is_dir())
 
+    # Home scratch directories (#28). Every fixture lives in the fixture HOME
+    # and a fixture XDG_CACHE_HOME; the /tmp clone pass, the system sweeps and
+    # every native cache command are stubbed out as in tmp_pass_runs.
+    def scratch_runs(self, *args, **env):
+        """--check, then a live run; yield (mode, {path: [(status, reason)]})."""
+        self.stub("python3", 'case "$*" in *system_sweep.py*|*system_report.py*) exit 0;; esac\n'
+                  'exec /usr/bin/python3 "$@"')
+        self.stub("git", 'case "$*" in *"/private/tmp/"*) exit 1;; esac\nexec /usr/bin/git "$@"')
+        for tool in ("brew", "pip", "uv", "pnpm", "bun"):
+            self.stub(tool, "exit 0")
+        self.stub("docker", "exit 1")
+        self.stub("gh", "exit 1")
+        if not (self.bin / "lsof").exists():
+            self.stub("lsof", "exit 1")
+        for mode in (["--check"], []):
+            result = self.cli(*mode, *args, "--json", **env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            records = {}
+            for i in json.loads(result.stdout)["items"]:
+                records.setdefault(i["path"], []).append((i["status"], i["reason"]))
+            yield mode, records, result
+
+    def scratch_repo(self):
+        """self.project as a repository pushed to remote.git; returns git()."""
+        def git(repo, *args):
+            return subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture",
+                                   "-c", "user.email=f@example.test", *args],
+                                  check=True, capture_output=True, text=True).stdout
+        remote = self.root / "remote.git"
+        git(self.root, "init", "-q", "--bare", "-b", "main", str(remote))
+        git(self.project, "init", "-q", "-b", "main")
+        (self.project / "README").write_text("fixture\n")
+        git(self.project, "add", "README")
+        git(self.project, "commit", "-q", "-m", "base")
+        git(self.project, "remote", "add", "origin", str(remote))
+        git(self.project, "push", "-q", "origin", "main")
+        return git
+
+    def scratch_worktree(self, git, wt, branch):
+        git(self.project, "branch", branch)
+        git(self.project, "push", "-q", "origin", branch)
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        git(self.project, "worktree", "add", "-q", str(wt), branch)
+
+    def scratch_clone(self, git, dest):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        git(self.root, "clone", "-q", str(self.root / "remote.git"), str(dest))
+        return dest
+
+    def test_home_scratch_directories_check_then_clean(self):
+        git = self.scratch_repo()
+        h, cache = self.root, self.root / "xdg-cache"
+        removed = {
+            h / "loom-1-builder": None,                     # empty
+            h / "loom-2-builder.AbCd1234": None,            # one clean, pushed clone
+            h / "loom-3-doctor": None,                      # one clean linked worktree
+            h / "agent-scratch-1": None,                    # scratch.home_globs
+            cache / "loom-15-worktrees.Ab12Cd34": None,     # built-in cache shape
+            cache / "tmp-wt.x": None,                       # scratch.cache_globs
+        }
+        kept = {
+            h / "loom-4-judge": "uncommitted/unpushed: repo",
+            h / "loom-5-builder": "uncommitted/unpushed: repo",
+            h / "loom-6-builder": "uncommitted/unpushed: repo",
+            h / "loom-7-builder": "ignored file not regenerable: .env: repo",
+            h / "loom-8-builder": "nested repository: tests/fixture: repo",
+            h / "loom-9-builder": "locked: keep me: wt",
+            h / "loom-10-builder": "recent activity: repo/README",
+            h / "loom-11-builder": "worktree of a missing repository: wt",
+            h / "loom-12-builder": "uncommitted/unpushed: b",
+            h / "loom-13-builder": "loose file: notes.log",
+            h / "loom-19-builder": "bare repository: mirror.git",
+            h / "loom-20-builder": "symlink: link",
+        }
+        for d in list(removed) + list(kept):
+            d.mkdir(parents=True)
+        self.scratch_clone(git, h / "loom-2-builder.AbCd1234/repo")
+        wt3 = h / "loom-3-doctor/wt"
+        self.scratch_worktree(git, wt3, "scratch-3")
+        (self.scratch_clone(git, h / "loom-4-judge/repo") / "draft.txt").write_text("wip")
+        repo5 = self.scratch_clone(git, h / "loom-5-builder/repo")
+        git(repo5, "commit", "-q", "--allow-empty", "-m", "local only")
+        repo6 = self.scratch_clone(git, h / "loom-6-builder/repo")
+        (repo6 / "README").write_text("stashed\n")
+        git(repo6, "stash", "-q")
+        repo7 = self.scratch_clone(git, h / "loom-7-builder/repo")
+        (repo7 / ".git/info/exclude").write_text(".env\n")
+        (repo7 / ".env").write_text("only copy")
+        repo8 = self.scratch_clone(git, h / "loom-8-builder/repo")
+        (repo8 / ".git/info/exclude").write_text("tests/\n")
+        git(self.root, "init", "-q", str(repo8 / "tests/fixture"))
+        (repo8 / "tests/fixture/data.txt").write_text("dirty")
+        wt9 = h / "loom-9-builder/wt"
+        self.scratch_worktree(git, wt9, "scratch-9")
+        git(self.project, "worktree", "lock", "--reason", "keep me", str(wt9))
+        self.scratch_clone(git, h / "loom-10-builder/repo")
+        gone = h / "gone-repo"
+        git(self.root, "init", "-q", "-b", "main", str(gone))
+        git(gone, "commit", "-q", "--allow-empty", "-m", "base")
+        git(gone, "worktree", "add", "-q", "--detach", str(h / "loom-11-builder/wt"), "main")
+        shutil.rmtree(gone)
+        clean12 = self.scratch_clone(git, h / "loom-12-builder/a")
+        (self.scratch_clone(git, h / "loom-12-builder/b") / "draft.txt").write_text("wip")
+        self.scratch_clone(git, h / "loom-13-builder/repo")
+        (h / "loom-13-builder/notes.log").write_text("agent log")
+        git(self.root, "init", "-q", "--bare", str(h / "loom-19-builder/mirror.git"))
+        (h / "loom-20-builder/link").symlink_to(h / "loom-1-builder")
+        # Never candidates: other names (the shapes are anchored, ASCII and
+        # case-sensitive), a symlink, a workspace dir, a denied name, a home
+        # shape in the cache directory, ~/.cache while XDG_CACHE_HOME points
+        # elsewhere.
+        target = h / "elsewhere/target"
+        others = [h / "loom-notes", h / "GitHub", h / "loom-16-Builder", h / "loom-16-builder.ab",
+                  h / "xloom-16-builder", h / "loom-16-büilder",
+                  cache / "loom-17-builder", h / ".cache/loom-18-worktrees.Ab12Cd34", target]
+        for d in others:
+            d.mkdir(parents=True)
+        (h / "loom-14-builder").symlink_to(target)
+        config = h / "clean.toml"
+        config.write_text('[scratch]\nhome_globs = ["agent-scratch-*", "GitH*", "work*"]\n'
+                          'cache_globs = ["tmp-wt.*"]\n')
+        self.backdate(*removed, *kept, *others)
+        os.utime(h / "loom-10-builder/repo/README")
+
+        for mode, records, result in self.scratch_runs("--system-only", CLEAN_CONFIG=str(config),
+                                                       XDG_CACHE_HOME=str(cache)):
+            check = mode == ["--check"]
+            for d in removed:
+                self.assertEqual(records.get(str(d)), [("would_remove" if check else "removed",
+                                                        "home scratch directory")], (mode, d))
+                self.assertEqual(d.exists(), check)
+            for d, reason in kept.items():
+                self.assertEqual(records.get(str(d)), [("kept", reason)], (mode, d))
+                self.assertTrue(d.is_dir())
+            for d in others + [h / "loom-14-builder", self.project.parent]:
+                self.assertNotIn(str(d), records)
+                self.assertTrue(d.is_dir())
+            # Nothing inside a scratch directory gets a record of its own.
+            inside = [p for p in records if any(p.startswith(f"{d}/") for d in [*removed, *kept])]
+            self.assertEqual(inside, [], mode)
+            self.assertTrue(clean12.is_dir())
+            self.assertEqual((repo7 / ".env").read_text(), "only copy")
+            listed = git(self.project, "worktree", "list", "--porcelain")
+            self.assertEqual(f"worktree {wt3}\n" in listed, check)
+            self.assertIn(f"worktree {wt9}\n", listed)
+            self.assertTrue(self.locked(git, self.project, wt9))
+            self.assertIn("Home scratch directories (idle >7 days)", result.stderr)
+
+    def test_home_scratch_stale_lock_released_only_in_a_live_run(self):
+        git = self.scratch_repo()
+        wt = self.root / "loom-21-builder/wt"
+        self.scratch_worktree(git, wt, "scratch-21")
+        git(self.project, "worktree", "lock", "--reason",
+            "claude agent a (pid 999999 start Tue Oct 27 23:12:16 2026)", str(wt))
+        self.backdate(wt.parent)
+        for mode, records, _ in self.scratch_runs("--system-only"):
+            check = mode == ["--check"]
+            self.assertEqual(records.get(str(wt.parent)),
+                             [("would_remove" if check else "removed", "home scratch directory")])
+            self.assertEqual(wt.parent.exists(), check)
+            if check:  # --check unlocks nothing
+                self.assertTrue(self.locked(git, self.project, wt))
+        self.assertNotIn(str(wt), git(self.project, "worktree", "list", "--porcelain"))
+
+    def test_home_scratch_open_handles_and_threshold(self):
+        busy, young = self.root / "loom-22-builder", self.root / "loom-23-builder"
+        for d in (busy, young):
+            (d / "sub").mkdir(parents=True)
+        (busy / "sub/log").write_text("")
+        self.backdate(busy, young)
+        # Two days old: recent under the default of 7, idle under a setting of 1.
+        two_days = __import__("time").time() - 2 * 86400
+        os.utime(young / "sub", (two_days, two_days))
+        self.stub("lsof", f'case "$*" in *"{busy}"*) printf "p1\\nn{busy}/sub/log\\n"; exit 0;; esac\n'
+                  'exit 1')
+        for mode, records, _ in self.scratch_runs("--system-only"):
+            self.assertEqual(records.get(str(busy)), [("kept", "open handles: sub/log")], mode)
+            self.assertEqual(records.get(str(young)), [("kept", "recent activity: sub")], mode)
+        config = self.root / "clean.toml"
+        config.write_text("[thresholds]\nhome_scratch_days = 1\n")
+        for mode, records, result in self.scratch_runs("--system-only", CLEAN_CONFIG=str(config)):
+            check = mode == ["--check"]
+            self.assertEqual(records.get(str(young)),
+                             [("would_remove" if check else "removed", "home scratch directory")])
+            self.assertIn("Home scratch directories (idle >1 days)", result.stderr)
+        self.assertTrue(busy.is_dir())
+
+    def test_home_scratch_environment_does_not_configure_the_pass(self):
+        young = self.root / "loom-24-builder"
+        young.mkdir()
+        two_days = __import__("time").time() - 2 * 86400
+        os.utime(young, (two_days, two_days))
+        other = self.root / "agent-scratch-2"
+        other.mkdir()
+        self.backdate(other)
+        # Shell variables the loader fills must not be seeded from the environment.
+        for mode, records, _ in self.scratch_runs(
+                "--system-only", HOME_SCRATCH_DAYS="1", HOME_SCRATCH_GLOBS="agent-*",
+                CACHE_SCRATCH_GLOBS="agent-*", XDG_CACHE_HOME=str(self.root)):
+            self.assertEqual(records.get(str(young)), [("kept", "recent activity: .")], mode)
+            self.assertNotIn(str(other), records)
+        self.assertTrue(other.is_dir())
+
+    def test_home_scratch_scoped_run_skips_the_step(self):
+        scratch = self.root / "loom-25-builder"
+        scratch.mkdir()
+        self.backdate(scratch)
+        for mode, records, result in self.scratch_runs("--system-only", "--project", str(self.project)):
+            self.assertEqual(records.get(str(self.root)),
+                             [("skipped", "home scratch directories omitted from scoped runs")])
+            self.assertNotIn(str(scratch), records)
+            self.assertEqual(result.stderr.count("home scratch directories (omitted from scoped runs)"), 1)
+        self.assertTrue(scratch.is_dir())
+
+    def test_home_scratch_worktree_is_left_to_this_pass(self):
+        """A clean worktree of a workspace project inside a kept scratch
+        directory is not removed by the worktree pass either."""
+        git = self.scratch_repo()
+        holder = self.root / "loom-26-builder"
+        wt = holder / "wt"
+        self.scratch_worktree(git, wt, "scratch-26")
+        (self.scratch_clone(git, holder / "dirty") / "draft.txt").write_text("wip")
+        self.backdate(holder)
+        for mode, records, _ in self.scratch_runs():
+            self.assertEqual(records.get(str(holder)), [("kept", "uncommitted/unpushed: dirty")], mode)
+            self.assertNotIn(str(wt), records)
+            self.assertTrue(wt.is_dir())
+        self.assertIn(f"worktree {wt}\n", git(self.project, "worktree", "list", "--porcelain"))
+
 
 if __name__ == "__main__":
     unittest.main()

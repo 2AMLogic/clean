@@ -6,8 +6,8 @@ Usage: config.py load|show|check [--config FILE]
 Precedence per key: flag > environment > config file > built-in default.
 An empty environment variable counts as unset. `load` prints one record per
 line, KEY<TAB>SOURCE<TAB>VALUE, for cleanup.sh; list keys repeat the line once
-per element; the cache and scratch sweep's settings and [retention] keys
-appear only when the file sets them. Values never contain control characters, so lines are safe to
+per element; the cache and scratch sweep's settings, [retention] keys and the
+home scratch settings appear only when the file sets them. Values never contain control characters, so lines are safe to
 split on tab. `show` prints a human-readable table; `check` only validates. `projects`
 checks the directories named by --project or CLEAN_PROJECTS and prints nothing.
 Every error is printed as "clean: <file>: <message>" and exits with status 2,
@@ -47,9 +47,11 @@ SWEEP_LIMITS = (
 SWEEP_LIMIT_MAX = 1000000  # Same range as option() in scripts/scratch.py.
 SCHEMA = {
     "workspace": ("dirs", "keep_projects"),
-    "thresholds": tuple(key for key, _, _, _ in THRESHOLDS) + ("sccache_min_mib",),
+    "thresholds": tuple(key for key, _, _, _ in THRESHOLDS) + ("sccache_min_mib",
+                                                               "home_scratch_days"),
     "scratch": ("roots", "pattern") + tuple(
-        key for table, key, _, _, _ in SWEEP_LIMITS if table == "scratch"),
+        key for table, key, _, _, _ in SWEEP_LIMITS if table == "scratch")
+        + ("home_globs", "cache_globs"),
     "retention": ("codex_sessions_days",),
 }
 THRESHOLD_MAX = 99999
@@ -546,6 +548,51 @@ def retention_settings(path, doc, settings):
         settings[name] = ("default", "off", None)
 
 
+# Home scratch directories (cleanup.sh): extra basename patterns for the direct
+# children of the home and cache directories, and their idle threshold. File
+# only; there are no environment variables. A pattern names directories
+# directly under the home directory, so it must be a name (no "/"), must not
+# reach dot folders, and must start with at least SCRATCH_GLOB_LITERAL literal
+# characters, so that no pattern can match every name.
+HOME_SCRATCH_DAYS = 7
+SCRATCH_GLOB_KEYS = (("home_globs", "HOME_SCRATCH_GLOB"), ("cache_globs", "CACHE_SCRATCH_GLOB"))
+SCRATCH_GLOB_LITERAL = 3
+SCRATCH_GLOB_WILDCARD = re.compile(r"[*?\[]")
+
+
+def scratch_globs(path, name, value):
+    string_list(path, name, value)
+    for entry in value:
+        label = f"{name} entry {entry!r}"
+        if "/" in entry:
+            fail(path, f"{label} must match a name, not a path (no '/')")
+        if entry.startswith("."):
+            fail(path, f"{label} must not start with '.'")
+        if "\\" in entry:
+            fail(path, f"{label} must not contain '\\'")
+        literal = SCRATCH_GLOB_WILDCARD.split(entry, 1)[0]
+        if len(literal) < SCRATCH_GLOB_LITERAL:
+            fail(path, f"{label} must start with at least {SCRATCH_GLOB_LITERAL} literal "
+                       "characters before any wildcard (*, ? or [)")
+    return list(dict.fromkeys(value))
+
+
+def home_scratch_settings(path, doc, settings):
+    limits = doc.get("thresholds", {})
+    name = "thresholds.home_scratch_days"
+    if "home_scratch_days" in limits:
+        settings[name] = ("file", threshold(path, name, limits["home_scratch_days"]), None)
+    else:
+        settings[name] = ("default", HOME_SCRATCH_DAYS, None)
+    scratch = doc.get("scratch", {})
+    for key, _ in SCRATCH_GLOB_KEYS:
+        name = "scratch." + key
+        if key in scratch:
+            settings[name] = ("file", scratch_globs(path, name, scratch[key]), None)
+        else:
+            settings[name] = ("default", [], "built-in loom-<issue>-... shapes only")
+
+
 def env_value(environ, key):
     value = environ.get(key, "")
     if value and CONTROL.search(value):
@@ -612,6 +659,7 @@ def resolve(environ, flag=None):
             settings[name] = ("default", default, None)
     sweep_settings(path, doc, environ, settings)
     retention_settings(path, doc, settings)
+    home_scratch_settings(path, doc, settings)
     return path, origin, settings
 
 
@@ -643,6 +691,13 @@ def load_lines(settings):
     source, value, _ = settings["retention.codex_sessions_days"]
     if source == "file":
         lines.append(f"RETENTION_CODEX_SESSIONS_DAYS\tfile\t{value}")
+    source, value, _ = settings["thresholds.home_scratch_days"]
+    if source == "file":
+        lines.append(f"HOME_SCRATCH_DAYS\tfile\t{value}")
+    for key, out in SCRATCH_GLOB_KEYS:
+        source, patterns, _ = settings["scratch." + key]
+        if source == "file":
+            lines += [f"{out}\tfile\t{p}" for p in patterns]
     return lines
 
 

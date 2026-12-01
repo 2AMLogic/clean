@@ -16,6 +16,10 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
   with no open handles and no uncommitted/unpushed work; full clones and
   linked worktrees there also pass the ignored-file check below (safety net 9),
   and a locked worktree is kept unless its lock names a process that is gone
+- Agent scratch directories directly in `~` and `~/.cache`
+  (`~/loom-<issue>-<role>[.XXXXXX]`, `~/.cache/loom-<issue>-worktrees.XXXXXX`)
+  that are idle, unused and hold nothing but clean, pushed git trees — see
+  [Home scratch directories](#home-scratch-directories)
 
 **Per-project (auto-detected):**
 - `node_modules`, `.next` — only when the project itself has been idle >7 days
@@ -252,6 +256,7 @@ worktree_days = 14
 lake_days = 7
 tmp_clone_hours = 1
 sccache_min_mib = 1024
+home_scratch_days = 7
 
 [scratch]
 roots = ["/Volumes/Build/scratch"]        # extra scratch roots (none by default)
@@ -260,6 +265,8 @@ tmp_days = 7
 session_days = 3
 scratch_days = 7
 npx_days = 7
+home_globs = ["agent-scratch-*"]          # added to the built-in ~/loom-<issue>-<role> shape
+cache_globs = []                          # added to ~/.cache/loom-<issue>-worktrees.XXXXXX
 
 [retention]
 codex_sessions_days = 30                  # off unless set; at least 7
@@ -284,11 +291,16 @@ codex_sessions_days = 30                  # off unless set; at least 7
 | `scratch.scratch_days` | `CLEAN_SCRATCH_AGE_DAYS` | `7` |
 | `scratch.npx_days` | `CLEAN_NPX_AGE_DAYS` | `7` |
 | `retention.codex_sessions_days` | none | off |
+| `thresholds.home_scratch_days` | none | `7` |
+| `scratch.home_globs` | none | none (built-in shape only) |
+| `scratch.cache_globs` | none | none (built-in shape only) |
 
 The `[scratch]` keys and `sccache_min_mib` configure the
 [scratch and package-cache sweep](#scratch-directories-and-package-caches).
 `[retention]` turns on [session history pruning](#session-history); it can
-only be set in the file.
+only be set in the file. `home_scratch_days`, `home_globs` and `cache_globs`
+configure [home scratch directories](#home-scratch-directories) and can only be
+set in the file too.
 
 - **Location**: `--config FILE` beats `CLEAN_CONFIG=FILE`, which beats
   `${XDG_CONFIG_HOME:-~/.config}/clean/config.toml`. A missing default file is
@@ -487,6 +499,69 @@ For sccache, it stops the cache server and reclaims recognized cache objects
 when they total at least 1 GiB, or at any size with `--aggressive`.
 `CLEAN_SCCACHE_MIN_MIB` sets the threshold in MiB. Preview mode reports sizes
 without stopping the server.
+
+## Home scratch directories
+
+Agent orchestrators such as Loom create scratch directories directly in the
+home directory and the cache directory, often holding a clone or a worktree,
+and do not remove them. The system phase looks at the direct children of
+`$HOME` and of `${XDG_CACHE_HOME:-~/.cache}` (never deeper) whose name has one
+of these shapes, on by default:
+
+- `~/loom-<issue>-<role>` or `~/loom-<issue>-<role>.XXXXXX`
+  (`^loom-[0-9]+-[a-z]+(\.[A-Za-z0-9]{6,16})?$`)
+- `~/.cache/loom-<issue>-worktrees.XXXXXX`
+  (`^loom-[0-9]+-worktrees\.[A-Za-z0-9]{6,16}$`)
+
+The shapes are anchored and ASCII-only. `scratch.home_globs` and
+`scratch.cache_globs` in the [config file](#config-file) add shell-style name
+patterns (`*`, `?`, `[...]`) matched against the name alone. A pattern must not
+contain `/` or `\`, must not start with `.`, and must start with at least three
+literal characters before its first wildcard, so no pattern can match every
+name; an invalid pattern stops the run with exit status 2 before anything is
+cleaned. There are no environment variables for these settings.
+
+Never a candidate, whatever its name: a symlink, anything that is not a
+directory, another user's directory, one on a different device from its
+parent, a workspace directory or project, `clean`'s own checkout, a tool home
+named by `CARGO_HOME`, `RUSTUP_HOME`, `ELAN_HOME`, `HOMEBREW_CELLAR`,
+`HOMEBREW_REPOSITORY` or `HOMEBREW_PREFIX`, a directory that holds or lies
+inside any of those, one inside another registered worktree, and the names
+`Library`, `Documents`, `Desktop`, `Downloads`, `Pictures`, `Movies`, `Music`,
+`GitHub`, `Projects`, `repos` and `src` (in any case). These are skipped
+without a record.
+
+Everything is decided before anything is removed. A directory is removed only
+if all of these hold, checked in this order; the first that fails keeps the
+whole directory, nothing inside it is touched, and the reason names the path
+inside it, as `<reason>: <path>`:
+
+1. Nothing inside changed for `thresholds.home_scratch_days` (7 by default),
+   anywhere in the tree.
+2. No process has anything inside it open (`lsof`; a failing `lsof` keeps).
+3. Every git tree inside (found without following symlinks or leaving the
+   device) is the top of its own work tree and not bare, holds no uncommitted,
+   unpushed or stashed work, nested repository, skip-worktree file or
+   operation in progress, and every git-ignored path in it is a regenerable
+   directory such as `node_modules/` (the same checks as
+   [external worktrees](#safety-nets)). A full clone with linked worktrees is
+   kept. A linked worktree must belong to a repository that still exists and
+   lists it, outside this directory, and a lock on it must name an owner
+   process that is gone.
+4. Nothing else is inside: a file, symlink, mount point or bare repository
+   outside those git trees keeps the directory (`loose file: notes.log`).
+   Empty directories are fine. Log files an agent left next to its clone
+   therefore keep the directory until you remove them.
+
+`--check` runs the same decisions and prints one line per directory, `Would
+remove` with its size or `Kept` with the reason; it unlocks and removes
+nothing. A live run checks again that the directory is the same one and still
+idle, then removes each linked worktree with `git worktree remove` on its own
+repository (no `--force`; if git refuses, the rest is left for a later run and
+the step fails), releasing a stale lock first, deletes the full clones, and
+removes the empty directories that remain with `rmdir`. Worktrees inside these
+directories are left out of the worktree pass, so a kept directory stays whole.
+Runs scoped with `--project` or `CLEAN_PROJECTS` skip the step with one line.
 
 ## Toolchains (elan and rustup)
 

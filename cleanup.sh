@@ -126,6 +126,10 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Docker (containers >24h old, dangling images, unused volumes, build cache)"
     echo "  • Stale /tmp clones (>$TMP_AGE_HOURS h idle, no open handles, no uncommitted/unpushed work;"
     echo "    a linked worktree there also needs every ignored path to be regenerable)"
+    echo "  • Agent scratch directories in ~ and ~/.cache (~/loom-<issue>-<role>[.XXXXXX],"
+    echo "    ~/.cache/loom-<issue>-worktrees.XXXXXX, scratch.home_globs/cache_globs):"
+    echo "    idle >7 days (thresholds.home_scratch_days), no open handles, every git"
+    echo "    tree inside clean and pushed, no other files; worktrees removed via git"
     echo "  • VS Code extension caches"
     echo "  • System logs >30 days old"
     echo ""
@@ -188,8 +192,10 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "Config file (optional): \${XDG_CONFIG_HOME:-~/.config}/clean/config.toml"
     echo "  [workspace]   dirs = [\"~/code\"], keep_projects = [\"name\"]"
     echo "  [thresholds]  venv_days, pycache_days, target_days, node_modules_days,"
-    echo "                worktree_days, lake_days, tmp_clone_hours, sccache_min_mib"
-    echo "  [scratch]     roots, pattern, tmp_days, session_days, scratch_days, npx_days"
+    echo "                worktree_days, lake_days, tmp_clone_hours, sccache_min_mib,"
+    echo "                home_scratch_days"
+    echo "  [scratch]     roots, pattern, tmp_days, session_days, scratch_days, npx_days,"
+    echo "                home_globs, cache_globs"
     echo "  [retention]   codex_sessions_days (off unless set; at least 7)"
     echo "  Precedence: flag > environment > config file > built-in default."
     echo "  Unknown keys, wrong types and unsafe workspace dirs are errors."
@@ -294,6 +300,10 @@ KEEP_REASON=CLEAN_KEEP_PROJECTS
 # Set only by [retention] in the config file. Start empty: bash imports
 # environment variables as shell variables, so one of this name must not leak in.
 RETENTION_CODEX_SESSIONS_DAYS=""
+# Home scratch directories: set only by the config file, never the environment.
+HOME_SCRATCH_DAYS=7
+HOME_SCRATCH_GLOBS=()
+CACHE_SCRATCH_GLOBS=()
 if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
     || [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ] \
     || [ -L "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ] \
@@ -335,6 +345,9 @@ if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
             SCRATCH_NPX_DAYS) export CLEAN_NPX_AGE_DAYS=$value ;;
             SCCACHE_MIN_MIB) export CLEAN_SCCACHE_MIN_MIB=$value ;;
             RETENTION_CODEX_SESSIONS_DAYS) RETENTION_CODEX_SESSIONS_DAYS=$value ;;
+            HOME_SCRATCH_DAYS) HOME_SCRATCH_DAYS=$value ;;
+            HOME_SCRATCH_GLOB) HOME_SCRATCH_GLOBS+=("$value") ;;
+            CACHE_SCRATCH_GLOB) CACHE_SCRATCH_GLOBS+=("$value") ;;
             *) die "internal error: unexpected config key '$key'" ;;
         esac
     done <<< "$cfg"
@@ -343,6 +356,7 @@ fi
 for value in "$VENV_AGE_DAYS" "$TMP_AGE_HOURS" "$PYCACHE_AGE_DAYS" "$TARGET_AGE_DAYS" "$NODE_MODULES_AGE_DAYS" "$WORKTREE_AGE_DAYS" "$LAKE_AGE_DAYS"; do
     [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || die "age thresholds must be positive decimal integers (1–99999)"
 done
+[[ "$HOME_SCRATCH_DAYS" =~ ^[1-9][0-9]{0,4}$ ]] || die "age thresholds must be positive decimal integers (1–99999)"
 
 # scripts/config.py validated each workspace dir (workspace.dirs entry,
 # CLEAN_PROJECT_DIR or auto-detected) and emitted its canonical physical
@@ -392,7 +406,7 @@ finish() {
     trap - EXIT
     python3 -B "$SCRIPT_DIR/scripts/summary.py" "$CLEAN_EVENT_FILE" "$JSON_MODE" "$CHECK_MODE" "$result" >&3 || result=$?
     rm -f "$CLEAN_EVENT_FILE" "$CLEAN_EVENT_FILE.candidates" "$run_dir/activity.json" "$run_dir/activity.json.dirs" \
-        "$run_dir/worktrees" "$run_dir/ignored"
+        "$run_dir/worktrees" "$run_dir/ignored" "$run_dir/scratch-walk" "$run_dir/scratch-lock"
     rm -rf -- "$run_dir/npm"
     rmdir "$run_dir"
     exit "$result"
@@ -1800,6 +1814,314 @@ for d in /private/tmp/*/; do
         remove_item "$d" "stale tmp clone"
     fi
 done
+echo ""
+
+# Agent scratch directories directly in the home and cache directories (#28):
+# ~/loom-<issue>-<role>[.XXXXXX] and ~/.cache/loom-<issue>-worktrees.XXXXXX,
+# often holding a clone or a worktree. Only direct children of $HOME and of
+# ${XDG_CACHE_HOME:-~/.cache} are looked at, by name: a built-in shape (an
+# anchored regular expression, ASCII only) or a scratch.home_globs /
+# scratch.cache_globs pattern, matched against the name alone.
+#
+# Never a candidate: a symlink, a non-directory, another user's directory, one
+# on another device than its parent, a workspace dir or project, clean's own
+# checkout, a tool home (CARGO_HOME and the like), a directory that holds one
+# of them or lies inside one, one inside another worktree, and the names below.
+#
+# Everything is decided before anything is removed. A candidate goes only if:
+#   1. nothing inside changed for thresholds.home_scratch_days (recursively);
+#   2. no process has anything inside it open;
+#   3. every git tree inside is the top of its own work tree, not bare, and
+#      passes unpushed_reason and unrecoverable_ignored_reason; a linked
+#      worktree must have a reachable repository that lists it, and any lock
+#      on it must name an owner process that is gone (release_stale_lock);
+#   4. nothing else is inside: no file, symlink, mount point or bare
+#      repository outside those trees (empty directories are fine).
+# The first failure keeps the whole directory, reported as "<reason>: <path
+# inside it>", and nothing inside is touched. --check runs the same decisions
+# and emits one record per candidate; it unlocks and removes nothing.
+# A live run re-checks the directory's identity and activity, removes linked
+# worktrees through git on their repository (no --force; a refusal stops it),
+# deletes the full clones, then removes the empty directories left (rmdir).
+HOME_SCRATCH_DIGIT='[0123456789]'
+HOME_SCRATCH_LOWER='[abcdefghijklmnopqrstuvwxyz]'
+HOME_SCRATCH_ALNUM='[0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]'
+HOME_SCRATCH_SHAPE="^loom-$HOME_SCRATCH_DIGIT+-$HOME_SCRATCH_LOWER+(\\.$HOME_SCRATCH_ALNUM{6,16})?\$"
+CACHE_SCRATCH_SHAPE="^loom-$HOME_SCRATCH_DIGIT+-worktrees\\.$HOME_SCRATCH_ALNUM{6,16}\$"
+# config.py's HOME_DENIED and AUTO_WORKSPACES, compared without case.
+HOME_SCRATCH_DENIED_NAMES=(library documents desktop downloads pictures movies music github projects repos src)
+HOME_SCRATCH_SEEN=""
+
+# Succeeds when name $1 in root kind $2 (home or cache) is a scratch name.
+home_scratch_name_matches() {
+    local name="$1" shape=$HOME_SCRATCH_SHAPE pat
+    [ "$2" = home ] || shape=$CACHE_SCRATCH_SHAPE
+    [[ "$name" =~ $shape ]] && return 0
+    if [ "$2" = home ]; then
+        set -- ${HOME_SCRATCH_GLOBS[@]+"${HOME_SCRATCH_GLOBS[@]}"}
+    else
+        set -- ${CACHE_SCRATCH_GLOBS[@]+"${CACHE_SCRATCH_GLOBS[@]}"}
+    fi
+    for pat in "$@"; do
+        # Unquoted on purpose: a glob match against the name only.
+        [[ "$name" == $pat ]] && return 0
+    done
+    return 1
+}
+
+# Prints "device:inode:owner:type" of $1 itself (never a symlink's target).
+home_scratch_identity() {
+    /usr/bin/stat -f '%d:%i:%u:%HT' "$1" 2>/dev/null
+}
+
+# Prints the first path inside $1 changed within $2 days, relative to $1, for
+# the kept reason only (the decision is has_recent_activity_days'); "." if none.
+home_scratch_recent_path() {
+    local found
+    found=$(/usr/bin/find "$1" \( -path '*/.git/index' -o -path '*/.git/index.lock' \
+        -o -path '*/.git/FETCH_HEAD' -o -path '*/.git/worktrees/*/index' \) -prune \
+        -o -mtime -"$2" ! \( -type d \( -name .git -o -path '*/.git/worktrees/*' ! -path '*/.git/worktrees/*/*' \) \) \
+        -print -quit 2>/dev/null) || found=""
+    case "$found" in "$1"/?*) echo "${found#"$1"/}" ;; *) echo . ;; esac
+}
+
+# Prints a path inside $1 that a process has open, relative to $1, for the
+# kept reason only (the decision is has_open_handles'); "." if none is named.
+home_scratch_open_path() {
+    local found
+    found=$(lsof -nP -Fn +D "$1" 2>/dev/null | sed -n 's/^n//p' | head -1) || found=""
+    case "$found" in "$1"/?*) echo "${found#"$1"/}" ;; *) echo . ;; esac
+}
+
+# Runs release_stale_lock for worktree $2 of repository $1 with CHECK_MODE=$3
+# and its records captured: succeeds, printing why, when the lock keeps it.
+home_scratch_lock_reason() {
+    local events="$run_dir/scratch-lock" reason
+    if ! : > "$events"; then
+        echo "lock state unreadable"; return 0
+    fi
+    if (CHECK_MODE=$3; CLEAN_EVENT_FILE=$events; release_stale_lock "$1" "$2") >/dev/null 2>&1; then
+        rm -f "$events"
+        return 1
+    fi
+    reason=$(tr '\0' '\n' < "$events" | sed -n 3p)
+    rm -f "$events"
+    echo "${reason:-lock not released}"
+}
+
+# Decides candidate $1 (a physical path). Sets HS_REASON to the first failed
+# condition ("<reason>: <path inside>") and fails, or succeeds with the linked
+# worktrees in HS_LINKED (their repositories in HS_OWNERS) and the full clones
+# in HS_CLONES. Every git tree found is added to TMP_PASS_PATHS, so the
+# worktree pass never evaluates a worktree inside a scratch directory again.
+home_scratch_decide() {
+    local cand="$1" walk="$run_dir/scratch-walk" tag value tree rel trees=() loose="" \
+          walked=true path top common i wt_real registered reason
+    HS_REASON="" HS_LINKED=() HS_OWNERS=() HS_CLONES=()
+    if python3 -I -B "$SCRIPT_DIR/scripts/scratch-contents.py" "$cand" > "$walk" 2>/dev/null; then
+        while IFS= read -r -d '' tag && IFS= read -r -d '' value; do
+            case "$tag" in
+                T)  trees+=("$value")
+                    if [ "$value" = . ]; then path=$cand; else path=$cand/$value; fi
+                    TMP_PASS_PATHS+="$path"$'\n' ;;
+                L) loose=$value ;;
+            esac
+        done < "$walk"
+    else
+        walked=false
+    fi
+    rm -f "$walk"
+    if has_recent_activity_days "$cand" "$HOME_SCRATCH_DAYS"; then
+        HS_REASON="recent activity: $(home_scratch_recent_path "$cand" "$HOME_SCRATCH_DAYS")"
+        return 1
+    fi
+    if has_open_handles "$cand"; then
+        HS_REASON="open handles: $(home_scratch_open_path "$cand")"
+        return 1
+    fi
+    if [ "$walked" = false ]; then
+        HS_REASON="could not search for git trees: ."
+        return 1
+    fi
+    for rel in ${trees[@]+"${trees[@]}"}; do
+        path=$cand
+        [ "$rel" = . ] || path=$cand/$rel
+        # Each git answer is checked before use: cd "" would succeed in place.
+        if [ -f "$path/.git" ] && [ ! -L "$path/.git" ]; then
+            if ! common=$(git -C "$path" rev-parse --git-common-dir 2>/dev/null) || [ -z "$common" ]; then
+                HS_REASON="worktree of a missing repository: $rel"
+                return 1
+            fi
+        elif [ ! -d "$path/.git" ] || [ -L "$path/.git" ]; then
+            HS_REASON="unrecognised .git: $rel"
+            return 1
+        fi
+        if ! top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null) || [ -z "$top" ] \
+           || ! top=$(cd "$top" 2>/dev/null && pwd -P) || [ "$top" != "$path" ]; then
+            HS_REASON="not the top of its own git work tree: $rel"
+            return 1
+        fi
+        if [ "$(git -C "$path" rev-parse --is-bare-repository 2>/dev/null)" != false ]; then
+            HS_REASON="bare repository: $rel"
+            return 1
+        fi
+        if reason=$(unpushed_reason "$path"); then
+            HS_REASON="$reason: $rel"
+            return 1
+        fi
+        if reason=$(unrecoverable_ignored_reason "$path"); then
+            HS_REASON="$reason: $rel"
+            return 1
+        fi
+        if [ -d "$path/.git" ]; then
+            HS_CLONES+=("$path")
+            continue
+        fi
+        # A linked worktree: its repository must exist and list it.
+        if ! load_worktrees "$path" || [ "$WT_COUNT" -lt 2 ] || [ -z "${WT_PATH[0]}" ] \
+           || ! top=$(cd "${WT_PATH[0]}" 2>/dev/null && pwd -P); then
+            HS_REASON="worktree of a missing repository: $rel"
+            return 1
+        fi
+        registered=false
+        for ((i = 1; i < WT_COUNT; i++)); do
+            [ -n "${WT_PATH[i]}" ] && wt_real=$(cd "${WT_PATH[i]}" 2>/dev/null && pwd -P) || continue
+            if [ "$wt_real" = "$path" ] && [ "${WT_BARE[i]}" = false ]; then registered=true; break; fi
+        done
+        if [ "$registered" = false ]; then
+            HS_REASON="not a linked worktree its repository lists: $rel"
+            return 1
+        fi
+        case "$top" in "$cand"|"$cand"/*)
+            HS_REASON="worktree of a repository in the same directory: $rel"
+            return 1 ;;
+        esac
+        if reason=$(home_scratch_lock_reason "$top" "$path" true); then
+            HS_REASON="$reason: $rel"
+            return 1
+        fi
+        HS_LINKED+=("$path")
+        HS_OWNERS+=("$top")
+    done
+    if [ -n "$loose" ]; then
+        HS_REASON=$loose
+        return 1
+    fi
+    return 0
+}
+
+# Evaluates directory $1 directly under root $2 (a physical directory).
+home_scratch_candidate() {
+    local d="$1" root="$2" cand id root_dev name lower denied p kib i detail reason
+    [ -d "$d" ] && [ ! -L "$d" ] || return 0
+    id=$(home_scratch_identity "$d") || return 0
+    root_dev=$(/usr/bin/stat -f %d "$root" 2>/dev/null) || return 0
+    case "$id" in "$root_dev:"*":$(id -u):Directory") ;; *) return 0 ;; esac
+    name=${d##*/}
+    lower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+    for denied in "${HOME_SCRATCH_DENIED_NAMES[@]}"; do
+        [ "$lower" != "$denied" ] || return 0
+    done
+    cand=$(cd "$d" 2>/dev/null && pwd -P) && [ "$cand" = "$d" ] || return 0
+    ! grep -qxF -- "$cand" <<< "$HOME_SCRATCH_SEEN" || return 0
+    HOME_SCRATCH_SEEN+="$cand"$'\n'
+    for p in ${HOME_SCRATCH_PROTECTED[@]+"${HOME_SCRATCH_PROTECTED[@]}"}; do
+        case "$p" in "$cand"|"$cand"/*) return 0 ;; esac
+        [ "$p" = "$HOME_SCRATCH_HOME" ] && continue
+        case "$cand" in "$p"/*) return 0 ;; esac
+    done
+    ! is_in_active_worktree "$cand" allow-self || return 0
+
+    if ! home_scratch_decide "$cand"; then
+        keep_item "$cand" "$HS_REASON"
+        return 0
+    fi
+    if ! kib=$(get_size_kib "$cand"); then
+        step_failed "$cand" "measure home scratch directory"
+        return 0
+    fi
+    # Re-check just before removal: still the same directory, still idle.
+    if [ -L "$cand" ] || [ "$(home_scratch_identity "$cand")" != "$id" ]; then
+        keep_item "$cand" "changed during evaluation: ."
+        return 0
+    fi
+    if has_recent_activity_days "$cand" "$HOME_SCRATCH_DAYS"; then
+        keep_item "$cand" "recent activity: $(home_scratch_recent_path "$cand" "$HOME_SCRATCH_DAYS")"
+        return 0
+    fi
+    detail="  [home scratch directory] $cand ($(bytes_to_human "$kib"))"
+    if [ "$CHECK_MODE" = true ]; then
+        term_line would_remove "  Would remove" "$detail"
+        record_item would_remove "$cand" "home scratch directory" "$((kib * 1024))"
+        # The branch step previews a closed-issue branch this frees.
+        for p in ${HS_LINKED[@]+"${HS_LINKED[@]}"}; do WT_WOULD_REMOVE+="$p"$'\n'; done
+        return 0
+    fi
+    printf '  Removing%s\n' "$detail"
+    for ((i = 0; i < ${#HS_LINKED[@]}; i++)); do
+        if reason=$(home_scratch_lock_reason "${HS_OWNERS[i]}" "${HS_LINKED[i]}" false); then
+            step_failed "$cand" "worktree lock not released: $reason: ${HS_LINKED[i]#"$cand"/}"
+            return 0
+        fi
+        # No --force: if git refuses, it says why and the rest stays.
+        remove_registered_worktree "${HS_OWNERS[i]}" "${HS_LINKED[i]}" || return 0
+        REMOVED_WORKTREES+="${HS_LINKED[i]}"$'\n'
+    done
+    for p in ${HS_CLONES[@]+"${HS_CLONES[@]}"}; do
+        # A full clone that passed every check above: plain delete is safe.
+        if ! rm -rf -- "$p"; then
+            step_failed "$cand" "remove clone ${p#"$cand"/}"
+            return 0
+        fi
+    done
+    # What is left is empty directories only: rmdir, deepest first.
+    if [ -e "$cand" ] || [ -L "$cand" ]; then
+        /usr/bin/find "$cand" -xdev -depth -type d -empty -delete 2>/dev/null || true
+    fi
+    if [ -e "$cand" ] || [ -L "$cand" ]; then
+        step_failed "$cand" "not empty after removing its git trees"
+        return 0
+    fi
+    record_item removed "$cand" "home scratch directory" "$((kib * 1024))"
+    term_line removed "    ✓ Removed"
+}
+
+home_scratch_pass() {
+    local cache root kind root_real p var
+    term_line step "Home scratch directories (idle >$HOME_SCRATCH_DAYS days)"
+    if [ "$EXPLICIT_PROJECTS" = true ]; then
+        term_line skipped "  Skipped" "  home scratch directories (omitted from scoped runs)"
+        record_item skipped "$HOME" "home scratch directories omitted from scoped runs"
+        return 0
+    fi
+    case "$HOME" in /?*) ;; *) return 0 ;; esac
+    HOME_SCRATCH_HOME=$(cd "$HOME" 2>/dev/null && pwd -P) || return 0
+    HOME_SCRATCH_PROTECTED=("$HOME_SCRATCH_HOME")
+    for p in "$SCRIPT_DIR" ${PROJECT_DIRS[@]+"${PROJECT_DIRS[@]}"} ${PROJECT_DIR:+"$PROJECT_DIR"} \
+             ${PROJECTS[@]+"${PROJECTS[@]}"}; do
+        HOME_SCRATCH_PROTECTED+=("$(cd "$p" 2>/dev/null && pwd -P || echo "$p")")
+    done
+    for var in CARGO_HOME RUSTUP_HOME ELAN_HOME HOMEBREW_CELLAR HOMEBREW_REPOSITORY HOMEBREW_PREFIX; do
+        p=${!var:-}
+        case "$p" in /*) HOME_SCRATCH_PROTECTED+=("$(cd "$p" 2>/dev/null && pwd -P || echo "$p")") ;; esac
+    done
+    cache=${XDG_CACHE_HOME:-}
+    case "$cache" in /*) ;; *) cache=$HOME/.cache ;; esac
+    for kind in home cache; do
+        root=$HOME
+        [ "$kind" = home ] || root=$cache
+        # A root must be a directory of this user's (not /, not /tmp).
+        root_real=$(cd "$root" 2>/dev/null && pwd -P) || continue
+        [ "$(/usr/bin/stat -f %u "$root_real" 2>/dev/null)" = "$(id -u)" ] || continue
+        for p in "$root_real"/*; do
+            home_scratch_name_matches "${p##*/}" "$kind" || continue
+            home_scratch_candidate "$p" "$root_real"
+        done
+    done
+    return 0
+}
+
+home_scratch_pass
 echo ""
 
 # =============================================================================
