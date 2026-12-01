@@ -14,6 +14,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import scratch
+import shutil
+import system_report
 import system_sweep
 
 
@@ -252,6 +254,506 @@ class SweepTests(unittest.TestCase):
             run.assert_called_once()
             self.assertFalse(obj.exists())
             self.assertTrue(unrelated.exists())
+
+
+class VersionedInstallTests(unittest.TestCase):
+    """~/.loom/opt/<tool>-<version>: only fixture homes, never the real one."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve() / "home"
+        self.opt = self.home / ".loom/opt"
+        self.opt.mkdir(parents=True)
+        self.events = self.home.parent / "events"
+        empty_path = self.home.parent / "bin"
+        empty_path.mkdir()
+        env = mock.patch.dict(os.environ, {"CLEAN_EVENT_FILE": str(self.events), "HOME": str(self.home),
+                                           "PATH": str(empty_path),
+                                           "LOOM_CONFIG_DEFAULTS_FILE": str(self.home / "no-defaults.json"),
+                                           "ELAN_HOME": str(self.home / ".elan"),
+                                           "RUSTUP_HOME": str(self.home / ".rustup")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.processes = mock.Mock()
+        self.processes.busy.return_value = ""
+        self.capture = io.StringIO()
+        output = contextlib.redirect_stdout(self.capture)
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+        for version in ("1.0.0", "1.1.0", "1.2.0", "1.3.0"):
+            self.install("tool", version)
+        self.config = self.home / ".loom/config.json"
+        self.config.write_text('{"tool_bin": "/somewhere/tool-1.2.0/bin/tool"}')
+        self.age()
+
+    def install(self, tool, version):
+        path = self.opt / f"{tool}-{version}"
+        for sub in ("node_modules/dep", "xdg/bin", "xdg/cache", "xdg/data", "xdg/state"):
+            (path / sub).mkdir(parents=True)
+        (path / "package.json").write_text("{}")
+        (path / "node_modules/dep/index.js").write_bytes(b"x" * 8192)
+        (path / "xdg/cache/blob").write_bytes(b"c" * 8192)
+        (path / "xdg/bin/tool").write_text("#!/bin/sh\n")
+        (path / "xdg/data/sessions.db").write_text("history")
+        (path / "xdg/state/state.json").write_text("{}")
+        return path
+
+    def age(self):
+        for root, dirs, files in os.walk(self.home, topdown=False):
+            for name in dirs + files:
+                os.utime(Path(root) / name, (1, 1), follow_symlinks=False)
+
+    def run_step(self, preview=False, aggressive=False, scoped=False, projects=()):
+        self.events.write_bytes(b"")
+        system_sweep.versioned_installs(preview, self.processes, aggressive, list(projects), scoped)
+        return self.records()
+
+    def records(self):
+        fields = self.events.read_bytes().split(b"\0")[:-1]
+        rows = [tuple(os.fsdecode(f) for f in fields[i:i + 4]) for i in range(0, len(fields), 4)]
+        return {Path(path).name: (status, reason, int(size)) for status, path, reason, size in rows}
+
+    def tree(self):
+        state = {}
+        for root, dirs, files in os.walk(self.home):
+            for name in dirs + files:
+                path = Path(root) / name
+                st = path.lstat()
+                data = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
+                state[str(path)] = (st.st_mode, st.st_mtime_ns, data)
+        return state
+
+    def assert_install_removed_state_kept(self, path):
+        self.assertEqual(sorted(p.name for p in path.iterdir()), ["xdg"])
+        self.assertEqual(sorted(p.name for p in (path / "xdg").iterdir()), ["data", "state"])
+        self.assertEqual((path / "xdg/data/sessions.db").read_text(), "history")
+
+    def test_check_classifies_each_version_and_changes_nothing(self):
+        before = self.tree()
+        records = self.run_step(preview=True)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(records["tool-1.0.0"][0], "would_remove")
+        self.assertGreater(records["tool-1.0.0"][2], 16384)
+        self.assertEqual(records["tool-1.1.0"][:2], ("kept", "rollback copy (removed only with --aggressive)"))
+        self.assertEqual(records["tool-1.2.0"][:2], ("kept", "referenced version"))
+        self.assertIn("staged upgrade", records["tool-1.3.0"][1])
+        aggressive = self.run_step(preview=True, aggressive=True)
+        self.assertEqual(aggressive["tool-1.1.0"][0], "would_remove")
+        self.assertEqual(aggressive["tool-1.3.0"][0], "kept")
+        self.assertEqual(self.tree(), before)
+
+    def test_live_run_removes_install_and_keeps_user_state(self):
+        records = self.run_step()
+        self.assertEqual(records["tool-1.0.0"][0], "removed")
+        self.assertGreater(records["tool-1.0.0"][2], 16384)
+        self.assert_install_removed_state_kept(self.opt / "tool-1.0.0")
+        for version in ("1.1.0", "1.2.0", "1.3.0"):
+            self.assertTrue((self.opt / f"tool-{version}/node_modules/dep/index.js").exists())
+        # What removal leaves behind is reported as kept, not as removable
+        # again, and its data and state survive any number of later runs.
+        self.age()
+        again = self.run_step(preview=True)
+        self.assertEqual(again["tool-1.0.0"][:2], ("kept", "install already removed; xdg data and state kept"))
+        self.assertGreater(again["tool-1.0.0"][2], 0)
+        self.assertEqual(again["tool-1.1.0"][0], "kept")
+        self.run_step(aggressive=True)
+        self.assert_install_removed_state_kept(self.opt / "tool-1.0.0")
+        self.assert_install_removed_state_kept(self.opt / "tool-1.1.0")
+        self.assertTrue((self.opt / "tool-1.2.0/package.json").exists())
+        self.assertTrue((self.opt / "tool-1.3.0/package.json").exists())
+
+    def test_version_without_user_state_is_removed_entirely(self):
+        bare = self.opt / "tool-0.9.0"
+        (bare / "lib").mkdir(parents=True)
+        (bare / "lib/a.js").write_text("a")
+        self.age()
+        self.run_step()
+        self.assertFalse(bare.exists())
+
+    def test_recent_file_inside_keeps_version(self):
+        (self.opt / "tool-1.0.0/xdg/data/sessions.db").touch()
+        records = self.run_step()
+        self.assertEqual(records["tool-1.0.0"][:2], ("kept", "activity in the last 30 days"))
+        self.assertTrue((self.opt / "tool-1.0.0/package.json").exists())
+
+    def test_busy_version_is_kept(self):
+        self.processes.busy.side_effect = lambda path: "open handles" if path.name == "tool-1.0.0" else ""
+        self.assertEqual(self.run_step()["tool-1.0.0"][:2], ("kept", "open handles"))
+        self.processes.busy.side_effect = OSError("lsof unavailable")
+        self.assertIn("process inspection unavailable", self.run_step()["tool-1.0.0"][1])
+        self.assertTrue((self.opt / "tool-1.0.0/package.json").exists())
+
+    def test_running_command_line_naming_version_keeps_it(self):
+        snapshot = scratch.ProcessSnapshot()
+        other = b"n/dev/null\0\n"
+        argv = os.fsencode(f"node {self.opt / 'tool-1.0.0'}/node_modules/dep/index.js serve\n")
+        with mock.patch("scratch.subprocess.run", return_value=subprocess.CompletedProcess([], 0, other, b"")), \
+             mock.patch("scratch.subprocess.check_output", return_value=argv):
+            self.processes = snapshot
+            records = self.run_step()
+        self.assertEqual(records["tool-1.0.0"][:2], ("kept", "running process references path"))
+        self.assertTrue((self.opt / "tool-1.0.0/package.json").exists())
+
+    def test_live_removal_rechecks_recency(self):
+        def touch_during_plan(path):
+            (path / "xdg/state/state.json").touch()
+            self.processes.busy.side_effect = None
+            return ""
+        self.processes.busy.side_effect = touch_during_plan
+        records = self.run_step()
+        self.assertEqual(records["tool-1.0.0"][:2], ("kept", "activity in the last 30 days"))
+        self.assertTrue((self.opt / "tool-1.0.0/package.json").exists())
+
+    def test_live_removal_rechecks_identity(self):
+        def replace_during_plan(path):
+            shutil.move(path, self.home / "moved")
+            shutil.copytree(self.home / "moved", path, symlinks=True)
+            self.processes.busy.side_effect = None
+            return ""
+        self.processes.busy.side_effect = replace_during_plan
+        self.assertEqual(self.run_step()["tool-1.0.0"][:2], ("kept", "entry replaced during scan"))
+        self.assertTrue((self.opt / "tool-1.0.0/package.json").exists())
+
+    @unittest.skipIf(os.getuid() == 0, "root reads mode 000 files")
+    def test_unreadable_config_keeps_everything(self):
+        self.config.chmod(0)
+        self.addCleanup(self.config.chmod, 0o600)
+        records = self.run_step()
+        self.assertEqual(len(records), 4)
+        for status, reason, _ in records.values():
+            self.assertEqual(status, "kept")
+            self.assertIn("Loom config unreadable", reason)
+        self.assertTrue((self.opt / "tool-1.0.0/package.json").exists())
+
+    @unittest.skipIf(os.getuid() == 0, "root reads mode 000 directories")
+    def test_unreadable_project_config_keeps_everything(self):
+        project = self.home / "projects/a"
+        (project / ".loom").mkdir(parents=True)
+        (project / ".loom").chmod(0)
+        self.addCleanup((project / ".loom").chmod, 0o700)
+        records = self.run_step(projects=[project])
+        self.assertTrue(all(status == "kept" for status, _, _ in records.values()))
+
+    def test_project_config_reference_counts(self):
+        project = self.home / "projects/a"
+        (project / ".loom-local").mkdir(parents=True)
+        (project / ".loom-local/local.json").write_text('{"tool_version": "1.0.0"}')
+        records = self.run_step(preview=True, projects=[project])
+        self.assertEqual(records["tool-1.0.0"][:2], ("kept", "referenced version"))
+
+    def test_no_referenced_version_keeps_all(self):
+        self.config.unlink()
+        records = self.run_step(aggressive=True)
+        for name in ("tool-1.0.0", "tool-1.1.0", "tool-1.2.0", "tool-1.3.0"):
+            self.assertEqual(records[name][:2], ("kept", "no referenced version of tool found"))
+        self.assertTrue((self.opt / "tool-1.0.0/package.json").exists())
+
+    def test_symlinked_and_misnamed_entries_are_kept(self):
+        target = self.install("elsewhere", "0.1.0")
+        shutil.move(target, self.home / "target")
+        (self.opt / "tool-0.5.0").symlink_to(self.home / "target", target_is_directory=True)
+        misnamed = self.opt / "tool-latest"
+        misnamed.mkdir()
+        self.age()
+        records = self.run_step(aggressive=True)
+        self.assertEqual(records["tool-0.5.0"][:2], ("kept", "not a real directory"))
+        self.assertEqual(records["tool-latest"][:2], ("kept", "name is not <tool>-<version>"))
+        self.assertTrue((self.home / "target/package.json").exists())
+        self.assertTrue(misnamed.exists())
+
+    def test_prefix_version_is_not_referenced_and_order_is_numeric(self):
+        for version in ("1.2", "1.20", "1.9", "1.10"):
+            self.install("opencode", version)
+        self.config.write_text('{"bin": "/x/opencode-1.20/bin/opencode", "tool": "/x/tool-1.2.0/bin"}')
+        self.age()
+        records = self.run_step(preview=True, aggressive=True)
+        self.assertEqual(records["opencode-1.20"][:2], ("kept", "referenced version"))
+        self.assertEqual(records["opencode-1.2"][0], "would_remove")
+        self.assertEqual(records["opencode-1.10"][0], "would_remove")
+        self.assertEqual(system_report.version_order("1.10", "1.9"), 1)
+        self.assertEqual(system_report.version_order("1.9.3", "1.10.0"), -1)
+        self.assertIsNone(system_report.version_order("1.2", "1.2.0"))
+        self.assertIsNone(system_report.version_order("1.2.0-rc1", "1.2.0"))
+        self.assertIsNone(system_report.install_name("tool-v1.2"))
+        # Without --aggressive the rollback copy is 1.10, not the lexically
+        # higher 1.9.
+        normal = self.run_step(preview=True)
+        self.assertEqual(normal["opencode-1.10"][0], "kept")
+        self.assertEqual(normal["opencode-1.9"][0], "would_remove")
+
+    def test_scoped_run_skips_step(self):
+        before = self.tree()
+        records = self.run_step(scoped=True)
+        self.assertEqual(records, {"versioned tool installs": ("skipped", "scoped run", 0)})
+        self.assertEqual(self.tree(), before)
+
+    def test_failure_part_way_is_reported(self):
+        rmtree = shutil.rmtree
+
+        def fail_on_cache(path, *args, **kwargs):
+            if Path(path).name == "cache":
+                raise PermissionError(13, "Permission denied", str(path))
+            return rmtree(path, *args, **kwargs)
+        with mock.patch("system_sweep.shutil.rmtree", side_effect=fail_on_cache), \
+             self.assertRaises(RuntimeError):
+            self.run_step()
+        status, reason, size = self.records()["tool-1.0.0"]
+        self.assertEqual(status, "failed")
+        self.assertIn("removal incomplete after freeing", reason)
+        self.assertTrue((self.opt / "tool-1.0.0/xdg/data/sessions.db").exists())
+        self.assertGreater(size, 8192)
+        self.assertFalse((self.opt / "tool-1.0.0/node_modules").exists())
+        self.assertTrue((self.opt / "tool-1.0.0/xdg/cache/blob").exists())
+
+    def test_report_states_sweep_reason(self):
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            system_report.tool_homes(self.home, [])
+        self.assertIn("tool-1.1.0/xdg (no reference found in scanned Loom configs or active binary path; "
+                      "system sweep keeps it: rollback copy", text.getvalue())
+        self.assertIn("tool-1.0.0/xdg (no reference found in scanned Loom configs or active binary path; "
+                      "system sweep removes the install", text.getvalue())
+
+    def link_loom(self):
+        """Make ~/.loom a symlink to ~/dotloom, as on a relocated volume."""
+        real = self.home / "dotloom"
+        (self.home / ".loom").rename(real)
+        (self.home / ".loom").symlink_to(real, target_is_directory=True)
+        return real / "opt"
+
+    def snapshot(self, handles=(), commands=()):
+        """A real ProcessSnapshot fed with lsof names and ps command lines."""
+        names = b"".join(b"n" + os.fsencode(name) + b"\0\n" for name in ("/dev/null", *handles))
+        argv = os.fsencode("".join(line + "\n" for line in ("sh", *commands)))
+        run = mock.patch("scratch.subprocess.run", return_value=subprocess.CompletedProcess([], 0, names, b""))
+        ps = mock.patch("scratch.subprocess.check_output", return_value=argv)
+        run.start()
+        ps.start()
+        self.addCleanup(run.stop)
+        self.addCleanup(ps.stop)
+        self.processes = scratch.ProcessSnapshot()
+
+    def test_open_handle_through_symlinked_loom_keeps_version(self):
+        real = self.link_loom()
+        # lsof reports the real path, never the ~/.loom spelling.
+        self.snapshot(handles=[str(real / "tool-1.0.0/node_modules/dep/index.js")])
+        records = self.run_step(aggressive=True)
+        self.assertEqual(records["tool-1.0.0"][:2], ("kept", "open handles"))
+        self.assertTrue((real / "tool-1.0.0/node_modules/dep/index.js").exists())
+        self.assertEqual(records["tool-1.1.0"][0], "removed")
+
+    def test_open_handle_through_symlinked_loom_is_rechecked_before_removal(self):
+        real = self.link_loom()
+        self.snapshot()
+        opened = os.fsencode(f"n{real / 'tool-1.0.0/package.json'}\0\n")
+        inspect = system_sweep.install_inspect
+
+        def open_after_plan(path, *args, **kwargs):
+            # The plan has run; a handle opens before the re-check refreshes.
+            scratch.subprocess.run.return_value = subprocess.CompletedProcess([], 0, b"n/dev/null\0\n" + opened, b"")
+            return inspect(path, *args, **kwargs)
+        with mock.patch("system_sweep.install_inspect", side_effect=open_after_plan):
+            records = self.run_step()
+        self.assertEqual(records["tool-1.0.0"][:2], ("kept", "open handles"))
+        self.assertTrue((real / "tool-1.0.0/package.json").exists())
+
+    def test_command_line_naming_either_spelling_keeps_version(self):
+        real = self.link_loom()
+        for spelling in (self.opt, real):
+            self.snapshot(commands=[f"node {spelling / 'tool-1.0.0'}/node_modules/dep/index.js serve"])
+            records = self.run_step()
+            self.assertEqual(records["tool-1.0.0"][:2], ("kept", "running process references path"))
+            self.assertTrue((real / "tool-1.0.0/package.json").exists())
+
+    def test_referenced_alias_protects_its_target(self):
+        self.install("tool", "1.1.5")
+        (self.opt / "tool-1.1").symlink_to("tool-1.1.5", target_is_directory=True)
+        self.config.write_text('{"a": "/x/tool-1.2.0/bin", "b": "/x/tool-1.1/bin"}')
+        self.age()
+        records = self.run_step(preview=True, aggressive=True)
+        self.assertEqual(records["tool-1.1"][:2], ("kept", "not a real directory"))
+        self.assertEqual(records["tool-1.1.5"][:2], ("kept", "referenced through tool-1.1"))
+        self.assertEqual(records["tool-1.0.0"][0], "would_remove")
+        # An alias naming another tool keeps the target in the same way.
+        (self.opt / "other-2.0").symlink_to("tool-1.0.0", target_is_directory=True)
+        self.config.write_text('{"a": "/x/tool-1.2.0/bin", "b": "/x/other-2.0/bin"}')
+        records = self.run_step(preview=True, aggressive=True)
+        self.assertEqual(records["tool-1.0.0"][:2], ("kept", "referenced through other-2.0"))
+
+    def assert_config_fails_closed(self, records, text=""):
+        self.assertEqual(len(records), 4)
+        for status, reason, _ in records.values():
+            self.assertEqual(status, "kept")
+            self.assertIn("Loom config unreadable", reason)
+            self.assertIn(text, reason)
+        self.assertTrue((self.opt / "tool-1.0.0/package.json").exists())
+
+    def test_dangling_symlink_config_keeps_everything(self):
+        os.environ["LOOM_TOOL_BIN"] = str(self.opt / "tool-1.2.0/bin/tool")
+        self.config.unlink()
+        self.config.symlink_to(self.home / "unmounted/dotfiles/config.json")
+        self.assert_config_fails_closed(self.run_step(aggressive=True), "config.json")
+
+    def test_directory_config_keeps_everything(self):
+        os.environ["LOOM_TOOL_BIN"] = str(self.opt / "tool-1.2.0/bin/tool")
+        self.config.unlink()
+        self.config.mkdir()
+        self.assert_config_fails_closed(self.run_step(aggressive=True), "not a regular file")
+
+    def test_fifo_config_keeps_everything_without_blocking(self):
+        self.config.unlink()
+        os.mkfifo(self.config)
+        self.assert_config_fails_closed(self.run_step(aggressive=True), "not a regular file")
+
+    def test_socket_and_device_configs_keep_everything(self):
+        os.environ["LOOM_TOOL_BIN"] = str(self.opt / "tool-1.2.0/bin/tool")
+        self.config.unlink()
+        self.config.symlink_to("/dev/null")
+        self.assert_config_fails_closed(self.run_step(aggressive=True), "not a regular file")
+        self.config.unlink()
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        short = Path(tempfile.mkdtemp(prefix="cfg", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, short)
+        server.bind(str(short / "s"))
+        self.config.symlink_to(short / "s")
+        self.assert_config_fails_closed(self.run_step(aggressive=True))
+
+    def test_non_utf8_config_keeps_everything(self):
+        self.config.write_bytes(b'{"tool_bin": "/x/tool-1.2.0/bin/tool", "n": "\xff"}')
+        self.assert_config_fails_closed(self.run_step(aggressive=True), "not UTF-8")
+
+    def test_read_error_mid_file_keeps_everything(self):
+        self.config.write_text('{"tool_bin": "/x/tool-1.2.0/bin/tool"}' + " " * (1 << 21))
+        read = os.read
+        calls = []
+
+        def fail_after_first_chunk(fd, size):
+            calls.append(fd)
+            if len(calls) > 1:
+                raise OSError(5, "Input/output error")
+            return read(fd, size)
+        with mock.patch("system_report.os.read", side_effect=fail_after_first_chunk):
+            records = self.run_step(aggressive=True)
+        self.assert_config_fails_closed(records, "Input/output error")
+
+    @unittest.skipIf(os.getuid() == 0, "root searches mode 000 directories")
+    def test_unreadable_config_parent_keeps_everything(self):
+        os.environ["LOOM_TOOL_BIN"] = str(self.opt / "tool-1.2.0/bin/tool")
+        parent = self.home / ".config/loom"
+        parent.mkdir(parents=True)
+        parent.chmod(0)
+        self.addCleanup(parent.chmod, 0o700)
+        self.assert_config_fails_closed(self.run_step(aggressive=True), "Permission denied")
+
+    def test_absent_configs_still_count_as_absent(self):
+        self.config.unlink()
+        os.environ["LOOM_TOOL_BIN"] = str(self.opt / "tool-1.2.0/bin/tool")
+        records = self.run_step(preview=True)
+        self.assertEqual(records["tool-1.0.0"][0], "would_remove")
+        self.assertEqual(records["tool-1.2.0"][:2], ("kept", "referenced version"))
+
+    def test_other_tool_version_key_is_not_a_reference(self):
+        for version in ("0.8.0", "0.9.0", "1.0.0"):
+            self.install("code", version)
+        self.config.write_text('opencode_version = "1.0.0"\nOPEN_CODE_VERSION=1.0.0\n'
+                               '{"tool_version": "1.2.0"}')
+        self.age()
+        records = self.run_step(preview=True, aggressive=True)
+        for version in ("0.8.0", "0.9.0", "1.0.0"):
+            self.assertEqual(records[f"code-{version}"][:2], ("kept", "no referenced version of code found"))
+        # The whole key still counts, including the LOOM_<TOOL>_VERSION form.
+        self.config.write_text('{"tool_version": "1.2.0"}')
+        os.environ["LOOM_CODE_VERSION"] = "1.0.0"
+        records = self.run_step(preview=True, aggressive=True)
+        self.assertEqual(records["code-1.0.0"][:2], ("kept", "referenced version"))
+        self.assertEqual(records["code-0.8.0"][0], "would_remove")
+
+    def test_directory_name_reference_needs_both_boundaries(self):
+        for version in ("1.1.0", "1.2.0", "1.2.0.1", "1.2.0+b1"):
+            self.install("opencode", version)
+        self.config.write_text('{"a": "/x/xopencode-1.2.0/bin", "b": "/x/opencode-1.2.0.1/bin",'
+                               ' "c": "/x/opencode-1.2.0+b1/bin", "tool": "/x/tool-1.2.0/bin"}')
+        self.age()
+        records = self.run_step(preview=True, aggressive=True)
+        self.assertEqual(records["opencode-1.2.0.1"][:2], ("kept", "referenced version"))
+        self.assertEqual(records["opencode-1.2.0+b1"][:2], ("kept", "referenced version"))
+        self.assertNotEqual(records["opencode-1.2.0"][1], "referenced version")
+        self.assertNotEqual(records["opencode-1.1.0"][1], "referenced version")
+        self.assertTrue(system_report.runtime_referenced(Path("/r/code-1.0.0"), "/x/code-1.0.0/bin"))
+        self.assertFalse(system_report.runtime_referenced(Path("/r/code-1.0.0"), "/x/opencode-1.0.0/bin"))
+        self.assertFalse(system_report.runtime_referenced(Path("/r/code-1.0.0"), 'opencode_version: "1.0.0"'))
+        self.assertFalse(system_report.runtime_referenced(Path("/r/code-1.0.0"), 'code_version: "1.0.0+b1"'))
+
+    def reset_opt(self, installs):
+        shutil.rmtree(self.opt)
+        self.opt.mkdir()
+        for name in installs:
+            self.install(*name.rsplit("-", 1))
+
+    def alias_records(self, installs, aliases, config, aggressive):
+        """Classify a fresh ~/.loom/opt; return the records of real directories."""
+        self.reset_opt(installs)
+        for alias, target in aliases:
+            (self.opt / alias).symlink_to(target, target_is_directory=True)
+        self.config.write_text(config)
+        self.age()
+        records = self.run_step(preview=True, aggressive=aggressive)
+        return {name: record for name, record in records.items() if not (self.opt / name).is_symlink()}
+
+    def test_alias_never_hides_a_direct_reference(self):
+        installs = [f"opencode-{v}" for v in ("0.3.0", "0.5.0", "0.7.0", "0.8.0", "1.0.0")]
+        direct = '{"a": "/x/opencode-0.5.0/bin", "b": "/x/opencode-1.0.0/bin"'
+        variants = ([("code-0.5", "opencode-0.5.0")],
+                    [("code-0.5", "opencode-0.5.0"), ("opencode-0.5", "opencode-0.5.0")],
+                    [("opencode-0.5", "opencode-0.5.0"), ("zcode-0.5", "opencode-0.5.0")])
+        for aggressive in (False, True):
+            baseline = self.alias_records(installs, [], direct + "}", aggressive)
+            self.assertEqual(baseline["opencode-0.7.0"][0], "kept")
+            self.assertEqual(baseline["opencode-0.8.0"][0], "kept")
+            for aliases in variants:
+                config = direct + "".join(f', "{alias}": "/x/{alias}/bin"' for alias, _ in aliases) + "}"
+                with self.subTest(aggressive=aggressive, aliases=aliases):
+                    self.assertEqual(self.alias_records(installs, aliases, config, aggressive), baseline)
+
+    def test_alias_alone_is_not_a_referenced_version(self):
+        installs = [f"tool-{v}" for v in ("0.9.0", "1.0.0", "1.1.5", "1.2.0")]
+        for config in ('{"bin": "/x/tool-1.1/bin"}', 'tool_version = "1.1"'):
+            for aggressive in (False, True):
+                with self.subTest(config=config, aggressive=aggressive):
+                    records = self.alias_records(installs, [("tool-1.1", "tool-1.1.5")], config, aggressive)
+                    self.assertEqual(records["tool-1.1.5"][:2], ("kept", "referenced through tool-1.1"))
+                    for version in ("0.9.0", "1.0.0", "1.2.0"):
+                        self.assertEqual(records[f"tool-{version}"][:2],
+                                         ("kept", "no referenced version of tool found"))
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            system_report.tool_homes(self.home, [])
+        self.assertIn("tool-1.1.5/xdg (system sweep keeps it: referenced through tool-1.1)", text.getvalue())
+        self.assertNotIn("tool-1.1.5/xdg (no reference found", text.getvalue())
+
+    def test_adding_an_alias_never_makes_a_kept_version_removable(self):
+        tools = [f"tool-{v}" for v in ("1.0.0", "1.1.0", "1.2.0", "1.3.0")]
+        opencode = [f"opencode-{v}" for v in ("0.3.0", "0.5.0", "0.7.0", "1.0.0")]
+        fixtures = ((tools, '{"a": "/x/tool-1.2.0/bin"}'),
+                    (tools, '{}'),
+                    (tools + opencode, '{"a": "/x/tool-1.3.0/bin", "b": "/x/opencode-0.5.0/bin"}'))
+        for installs, config in fixtures:
+            for aggressive in (False, True):
+                baseline = self.alias_records(installs, [], config, aggressive)
+                for target in installs:
+                    tool, version = target.rsplit("-", 1)
+                    for alias in (f"{tool}-{version}.99", "alias-9.9"):
+                        with self.subTest(config=config, aggressive=aggressive, alias=alias, target=target):
+                            records = self.alias_records(
+                                installs, [(alias, target)],
+                                config[:-1] + (", " if config != "{}" else "") + f'"z": "/x/{alias}/bin"}}',
+                                aggressive)
+                            self.assertEqual(records[target][0], "kept")
+                            for name, (status, _, _) in baseline.items():
+                                if status == "kept":
+                                    self.assertEqual(records[name][0], "kept", name)
 
 
 class SessionHistoryTests(unittest.TestCase):

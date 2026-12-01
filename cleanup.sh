@@ -1557,6 +1557,9 @@ if [ -n "$RETENTION_CODEX_SESSIONS_DAYS" ] && [ "$EXPLICIT_PROJECTS" = true ]; t
 elif [ -n "$RETENTION_CODEX_SESSIONS_DAYS" ]; then
     sweep_args+=(--codex-sessions-days "$RETENTION_CODEX_SESSIONS_DAYS")
 fi
+# Versioned tool installs: workspace Loom configs join the reference scan; scoped runs skip the step.
+[ "$EXPLICIT_PROJECTS" = false ] || sweep_args+=(--scoped)
+for project in ${PROJECTS[@]+"${PROJECTS[@]}"}; do sweep_args+=(--project "$project"); done
 python3 -B "$SCRIPT_DIR/scripts/system_sweep.py" "${sweep_args[@]}" || step_failed "system caches" "cache or scratch pass failed"
 echo ""
 
