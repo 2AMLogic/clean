@@ -21,12 +21,18 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
 - Python virtualenvs (`venv`, `.venv`) >7 days
 - Rust `target/` directories >7 days
 - Java/Kotlin `build/`, `.gradle/`
-- Git maintenance (`gc --auto`, `worktree prune`)
+- Git maintenance (`gc --auto`; drops worktree records whose directories are
+  provably gone, never those on an unmounted volume)
 
-**Worktree cleanup (requires [gh CLI](https://cli.github.com)):**
-- Removes worktrees for closed GitHub issues (`.loom/worktrees/issue-*`, `.claude/worktrees/issue-*`)
-- Removes stale agent-workflow worktrees (everything else under those roots) once
-  idle >14 days with no WIP
+**Worktree cleanup (closed-issue checks need [gh CLI](https://cli.github.com)):**
+- Every linked worktree `git worktree list` reports for a workspace repo is
+  evaluated once, wherever it lives: under `.loom/worktrees` / `.claude/worktrees`
+  (managed), in the workspace beside the repo, on another volume, or nested in a
+  `mktemp`-style directory (external)
+- Removes worktrees for closed GitHub issues (`issue-N`)
+- Removes other stale worktrees once idle >14 days with no WIP; external ones
+  also need every git-ignored path to be a regenerable artifact (see below)
+- Removes the parent directories an external removal left empty
 - Deletes local feature branches for closed issues (`feature/issue-*`)
 - Kills stale Loom tmux sessions (`loom-*`)
 
@@ -41,7 +47,12 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
 3. **Active worktree check** — never touches files inside live git worktrees
    (symlink-safe, so `/tmp` vs `/private/tmp` aliasing can't defeat it)
 4. **WIP check** — never deletes uncommitted/untracked files or commits that no
-   remote ref contains, including on branches with no upstream configured
+   remote ref contains, including on branches with no upstream configured. It
+   also keeps what `git status` never shows: a nested repository anywhere in
+   the tree (even inside an ignored `node_modules`), files flagged
+   `skip-worktree` or `assume-unchanged` (so sparse checkouts are always
+   kept), an in-progress rebase, `am`, merge, cherry-pick, revert or bisect,
+   and per-worktree refs (`refs/worktree/*`, `refs/bisect/*`)
 5. **GitHub issue check** — only cleans issue worktrees/branches for CLOSED issues
 6. **Tool-native commands** — uses `cargo clean`, `uv cache prune`, etc. over `rm -rf`;
    registered worktrees are removed via `git worktree remove` (no `--force`, no
@@ -56,6 +67,40 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
    that set Loom's `clean.keepBuildArtifacts`. Neither the age test nor `lsof`
    can see this dependency: a running MCP server holds no open handle on
    modules it has already loaded. Add others with `CLEAN_KEEP_PROJECTS`
+9. **Ignored files outside the managed roots** — `git worktree remove` deletes
+   git-ignored files, which the WIP check cannot see. A worktree outside
+   `.loom/worktrees` and `.claude/worktrees` may be one a person made, whose
+   ignored `.env` or data file is the only copy, so it is kept unless every
+   path that `git status --ignored=matching` reports as ignored is a
+   directory that an ignore pattern matched *itself* (from any `.gitignore`,
+   `.git/info/exclude` or `core.excludesFile`), is a real directory and not a
+   symlink, and is named exactly `node_modules`, `target`, `.venv`, `venv`,
+   `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.next`,
+   `.lake` or `.gradle`, and does not sit inside another ignored directory
+   (inside an ignored `config/` that holds a committed file, git reports a
+   hand-made `config/venv/` as its own record although no pattern names it).
+   Any other ignored path keeps the worktree, and the
+   `Kept` line names the first one: an ignored file, including one inside a
+   `venv/` (`venv/.env` under `.env`, or under a whitelist-style `*` / `!*/`
+   `.gitignore`), and a directory with any other name. Two cases keep more
+   than strictly needed: a build directory ignored only from inside itself (a
+   `.venv` whose only rule is its own `.gitignore` containing `*`), and a
+   `__pycache__/` matched only by a `*.pyc` pattern. By design, a hand-made
+   file inside a directory that a pattern does match (a root `node_modules/`
+   or `/target`, or a broad `*` that also matches `venv` itself) goes with the
+   worktree, which is why `build` and `dist` are not on the list
+10. **Unmounted volumes** — git calls a worktree "prunable" when its directory
+    is missing, and cannot tell a deleted directory from a disconnected disk.
+    A repo's records are pruned only when every missing path is proven gone:
+    its deepest existing parent is a real directory reached without symlinks,
+    a path under `/Volumes/<name>` (or `/mnt`, `/media`) has that volume mounted,
+    and its last commit is on a branch, remote or tag. Otherwise every record
+    is kept and the reason is reported. `--check` lists the records a run
+    would prune
+11. **Empty parents** — after removing an external worktree, only parents its
+    removal emptied are removed, with `rmdir` (never `rm -r`), at most five
+    levels, stopping at `$HOME` and its direct children, volume and temp roots,
+    and any directory holding a workspace project or another registered worktree
 
 ## Install
 
@@ -114,8 +159,10 @@ Select exact workspaces with repeatable `--project DIR` flags or a colon-separat
 `CLEAN_PROJECTS` list. Both forms can be combined. Select a single phase with
 `--projects-only`, `--worktrees-only` or `--system-only`. The default runs all
 three phases. The system phase operates on host caches. Global tmux sessions
-are skipped in scoped or unattended runs. Worktree cleanup skips GitHub lookups
-when authentication or the network is unavailable.
+are skipped in scoped or unattended runs. When GitHub authentication or the
+network is unavailable, worktree cleanup keeps `issue-N` worktrees and
+`feature/issue-*` branches ("issue state unknown") and still removes other
+stale worktrees.
 
 ```sh
 clean --projects-only --project /work/app --project '/work/tool kit' --check --json
@@ -248,16 +295,27 @@ shipped with the macOS developer tools’ Python 3.9.
 
 This tool is built for workflows that use git worktrees for issue-based development (e.g., [Loom](https://github.com/rjwalters/loom)). The worktree cleanup section:
 
-- Scans each repo's `.loom/worktrees/` and `.claude/worktrees/` directories
+- Takes every linked worktree from each repo's `git worktree list`, wherever it
+  lives. The main checkout and bare entries are never candidates. A linked
+  worktree directly in the workspace is treated as a worktree of its repo, not
+  as a separate project
+- Also walks `.loom/worktrees/` and `.claude/worktrees/` for what git does not
+  know about: stray full clones (same rules) and residue
 - For `issue-N` worktrees: checks the GitHub issue via `gh issue view` and only
   removes worktrees where the issue is **CLOSED**
-- For everything else (agent scratch worktrees): only removes after
-  `WORKTREE_AGE_DAYS` of no activity anywhere in the tree
+- For everything else (agent scratch worktrees, detached HEADs): only removes
+  after `WORKTREE_AGE_DAYS` of no activity anywhere in the tree. Worktrees
+  outside the managed roots need that idle time even for a closed issue
 - Always keeps worktrees with uncommitted changes or commits not on any remote
-  (even when the branch has no upstream), or with a live process inside
+  (even when the branch has no upstream), with a live process inside, or locked
+  by a process that is still running or by hand
+- Outside the managed roots, also keeps worktrees holding ignored files that
+  are not regenerable artifacts (safety net 9)
+- Keeps worktrees reached through a symlink, and missing ones that are locked
 - Directories that aren't git trees at all are reported and never deleted
   (they may be residue of a lost worktree registration)
-- Cleans up orphaned `feature/issue-*` branches for closed issues
+- Cleans up orphaned `feature/issue-*` branches for closed issues once no
+  worktree holds them
 
 ## System diagnostics
 

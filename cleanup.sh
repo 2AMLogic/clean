@@ -20,6 +20,12 @@
 #   7. Pattern matching — only known cache/temp patterns, never source
 #   8. Runtime projects — a project an MCP config, a linked CLI or Loom's
 #      clean.keepBuildArtifacts says is run in place keeps all its artifacts
+#   9. Worktrees outside the managed roots — kept if any git-ignored path is
+#      not a regenerable artifact (REGENERABLE_IGNORED_DIRS, strict rule in
+#      ignored_path_regenerable); every worktree also keeps nested repos,
+#      skip-worktree/assume-unchanged edits and in-progress operations
+#  10. Unmounted volumes — a missing worktree's record is pruned only when its
+#      directory is provably gone, not on a disk that is merely disconnected
 
 set -e
 
@@ -54,6 +60,17 @@ TARGET_AGE_DAYS=${CLEAN_TARGET_AGE_DAYS:-7}
 NODE_MODULES_AGE_DAYS=${CLEAN_NODE_MODULES_AGE_DAYS:-7}
 WORKTREE_AGE_DAYS=${CLEAN_WORKTREE_AGE_DAYS:-14}
 LAKE_AGE_DAYS=${CLEAN_LAKE_AGE_DAYS:-7}
+# The only list that governs removing a linked worktree OUTSIDE the managed
+# roots (.loom/worktrees, .claude/worktrees). `git worktree remove` without
+# --force deletes git-ignored files, and the WIP check cannot see them, so such
+# a worktree is kept unless every ignored path git reports (matching mode) is
+# a directory an ignore pattern matched itself, with one of these exact names
+# (see ignored_path_regenerable). A .venv ignored only by its own "*"
+# .gitignore, or a __pycache__/ only by "*.pyc", therefore keeps its worktree.
+# Generic names like build/ and dist/ are deliberately absent: a hand-made
+# file inside an ignored directory is invisible to git status.
+readonly REGENERABLE_IGNORED_DIRS=(node_modules target .venv venv __pycache__ .pytest_cache
+    .ruff_cache .mypy_cache .next .lake .gradle)
 SHARED_CARGO_SUMMARY=""
 CHECK_MODE=false
 AGGRESSIVE_MODE=false
@@ -110,14 +127,21 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Python venvs (root + subdirs) >$VENV_AGE_DAYS days"
     echo "  • Rust target/ dirs (root + monorepo subdirs) >$TARGET_AGE_DAYS days"
     echo "  • Java/Kotlin build/, .gradle/"
-    echo "  • git gc --auto + git worktree prune"
+    echo "  • git gc --auto; records of worktrees whose directories are provably gone"
+    echo "    (never one on an unmounted volume or behind a symlink)"
     echo ""
-    echo "Worktree cleanup (requires gh CLI):"
-    echo "  • Worktrees for closed GitHub issues (.loom/worktrees/issue-*, .claude/worktrees/issue-*)"
-    echo "  • Stale agent-workflow worktrees (.loom/worktrees/*, .claude/worktrees/*)"
-    echo "    — only if idle >$WORKTREE_AGE_DAYS days (recursive — activity anywhere in the"
-    echo "    tree counts), clean, fully on a remote (unpushed commits kept even with"
-    echo "    no upstream configured), and no live process"
+    echo "Worktree cleanup (closed-issue checks need the gh CLI):"
+    echo "  • Every linked worktree git lists for a workspace repo, wherever it lives"
+    echo "  • issue-N worktrees for closed GitHub issues"
+    echo "  • Other stale worktrees — only if idle >$WORKTREE_AGE_DAYS days (recursive — activity"
+    echo "    anywhere in the tree counts), clean, fully on a remote (unpushed commits"
+    echo "    kept even with no upstream configured), and no live process"
+    echo "  • Never with a nested repository, skip-worktree/assume-unchanged files,"
+    echo "    an in-progress rebase/merge/cherry-pick/bisect or per-worktree refs"
+    echo "  • Outside .loom/worktrees and .claude/worktrees, also only if every ignored"
+    echo "    path is a directory that an ignore pattern matches itself, named:"
+    echo "${REGENERABLE_IGNORED_DIRS[*]}" | fold -s -w 66 | sed 's/ *$//; s/^/      /'
+    echo "    then the parent directories that removal emptied (rmdir only)"
     echo "  • Feature branches for closed issues (feature/issue-*)"
     echo "  • Loom tmux sessions (loom-*)"
     echo ""
@@ -129,6 +153,9 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • GitHub issue status check (only cleans issue worktrees for CLOSED issues)"
     echo "  • Tool-native commands when possible (cargo clean, uv cache prune);"
     echo "    registered worktrees removed via git worktree remove, never rm -rf"
+    echo "  • Ignored-file check outside the managed worktree roots (an ignored .env"
+    echo "    or data file keeps the worktree)"
+    echo "  • Unmounted-volume check before pruning missing worktree records"
     echo "  • Runtime projects (MCP servers in Claude/Codex/Cursor configs, CLIs"
     echo "    linked onto PATH or npm-linked, Loom keepBuildArtifacts) keep their"
     echo "    node_modules, target/, venvs and build/ regardless of age"
@@ -298,7 +325,8 @@ finish() {
     local result=$?
     trap - EXIT
     python3 -B "$SCRIPT_DIR/scripts/summary.py" "$CLEAN_EVENT_FILE" "$JSON_MODE" "$CHECK_MODE" "$result" >&3 || result=$?
-    rm -f "$CLEAN_EVENT_FILE" "$CLEAN_EVENT_FILE.candidates" "$run_dir/activity.json" "$run_dir/activity.json.dirs"
+    rm -f "$CLEAN_EVENT_FILE" "$CLEAN_EVENT_FILE.candidates" "$run_dir/activity.json" "$run_dir/activity.json.dirs" \
+        "$run_dir/worktrees" "$run_dir/ignored"
     rm -rf -- "$run_dir/npm"
     rmdir "$run_dir"
     exit "$result"
@@ -414,48 +442,90 @@ has_recent_activity_hours() {
 
 source "$SCRIPT_DIR/scripts/build-artifacts.sh"
 
-# Returns 0 (true) if the git repo/worktree at $1 holds work that exists
-# nowhere else: uncommitted/untracked files, commits ahead of upstream, or —
-# when no upstream is configured (the norm for agent scratch worktrees) — a
-# HEAD that no remote ref contains. Non-git dirs report "has WIP" so callers
-# preserve them.
-has_unpushed_work() {
-    local wt="$1"
+# Prints why the git repo/worktree at $1 holds work that exists nowhere else,
+# and succeeds; fails, printing nothing, when it holds none. Work is:
+# uncommitted/untracked files, commits ahead of upstream, or — when no
+# upstream is configured (the norm for agent scratch worktrees) — a HEAD that
+# no remote ref contains; and also what `git status` never shows and
+# `git worktree remove` does not refuse: a nested repository anywhere below
+# (even in an ignored directory), an index entry flagged skip-worktree or
+# assume-unchanged (local edits to it are invisible; sparse checkouts are
+# therefore always kept), an in-progress rebase, am, merge, cherry-pick,
+# revert or bisect, and per-worktree refs. Any probe that fails counts as
+# work. Non-git dirs count as work so callers preserve them. Runs in a
+# subshell (pipefail stays local).
+unpushed_reason() (
+    set -o pipefail
+    wt="$1"
+    generic="uncommitted/unpushed"
 
     if ! git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
-        return 0
+        echo "$generic"; exit 0
     fi
 
-    local changes
     if [ -d "$wt/.git" ]; then
         # Removing a full clone also removes refs and other worktrees' metadata.
-        local refs worktrees nested
-        refs=$(git -C "$wt" rev-list -1 --all --not --remotes) || return 0
-        [ -z "$refs" ] && ! git -C "$wt" rev-parse --verify -q refs/stash >/dev/null || return 0
-        worktrees=$(git -C "$wt" worktree list --porcelain) || return 0
-        [ "$(awk '/^worktree / {n++} END {print n+0}' <<< "$worktrees")" = 1 ] || return 0
-        nested=$(/usr/bin/find "$wt" -mindepth 1 -path "$wt/.git" -prune -o -name .git -print -quit) || return 0
-        [ -z "$nested" ] || return 0
+        refs=$(git -C "$wt" rev-list -1 --all --not --remotes) || { echo "$generic"; exit 0; }
+        if [ -n "$refs" ] || git -C "$wt" rev-parse --verify -q refs/stash >/dev/null; then
+            echo "$generic"; exit 0
+        fi
+        worktrees=$(git -C "$wt" worktree list --porcelain) || { echo "$generic"; exit 0; }
+        [ "$(awk '/^worktree / {n++} END {print n+0}' <<< "$worktrees")" = 1 ] || { echo "$generic"; exit 0; }
+    fi
+    # A nested repository's commits live only in its own .git (a file or a
+    # directory), which removal deletes with it. git status hides one inside
+    # an ignored directory. The search skips our own .git, follows no
+    # symlinks and stops at the first hit; a failed search keeps.
+    if ! nested=$(cd "$wt" && /usr/bin/find . -mindepth 1 -path ./.git -prune -o -name .git -print -quit 2>/dev/null); then
+        echo "could not search for nested repositories"; exit 0
+    fi
+    if [ -n "$nested" ]; then
+        nested=${nested#./}
+        echo "nested repository: ${nested%/.git}"; exit 0
     fi
     if ! changes=$(git -C "$wt" status --porcelain --untracked-files=all) || [ -n "$changes" ]; then
-        return 0
+        echo "$generic"; exit 0
+    fi
+    # `git ls-files -v`: S = skip-worktree, a lowercase tag = assume-unchanged.
+    if ! flagged=$(git -C "$wt" -c core.quotePath=false ls-files -v \
+                   | awk 'f == "" && /^([a-z]|S) / { f = $0 } END { print f }'); then
+        echo "could not read index flags"; exit 0
+    fi
+    case "$flagged" in
+        "S "*) echo "skip-worktree file: ${flagged#S }"; exit 0 ;;
+        ?" "*) echo "assume-unchanged file: ${flagged#? }"; exit 0 ;;
+    esac
+    if ! git_dir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null); then
+        echo "$generic"; exit 0
+    fi
+    for op in "rebase-merge:rebase" "rebase-apply:rebase or am" "MERGE_HEAD:merge" \
+              "CHERRY_PICK_HEAD:cherry-pick" "REVERT_HEAD:revert" "sequencer:cherry-pick or revert" \
+              "BISECT_START:bisect"; do
+        if [ -e "$git_dir/${op%%:*}" ] || [ -L "$git_dir/${op%%:*}" ]; then
+            echo "${op#*:} in progress: $git_dir/${op%%:*}"; exit 0
+        fi
+    done
+    if ! ref=$(git -C "$wt" for-each-ref --count=1 --format='%(refname)' refs/worktree refs/bisect); then
+        echo "$generic"; exit 0
+    fi
+    if [ -n "$ref" ]; then
+        echo "per-worktree ref: $ref"; exit 0
     fi
 
     if git -C "$wt" rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
-        local unpushed
         unpushed=$(git -C "$wt" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 1)
-        [ "${unpushed:-1}" -gt 0 ] && return 0
+        if [ "${unpushed:-1}" -gt 0 ]; then echo "$generic"; exit 0; fi
     else
-        # No upstream: HEAD must be reachable from SOME remote ref, else the
-        # commits only exist locally. (grep-free: head -1 of the containment
-        # list; `|| true` guards set -e when HEAD is on no remote ref.)
-        local on_remote
+        # No upstream (a detached HEAD has none): HEAD must be reachable from
+        # SOME remote ref, else the commits only exist locally.
         on_remote=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null | head -1) || true
-        [ -z "$on_remote" ] && return 0
+        if [ -z "$on_remote" ]; then
+            echo "$generic: HEAD $(git -C "$wt" rev-parse --short HEAD 2>/dev/null) is on no remote"; exit 0
+        fi
     fi
 
-    return 1
-}
+    exit 1
+)
 
 # A locked worktree is only safe to unlock when its lock names an owner process
 # that no longer exists. Claude Code writes `... (pid N start <lstart>)`.
@@ -532,11 +602,23 @@ remove_registered_worktree() {
 # Fails when git cannot list the worktrees, so callers never read an error as
 # "not checked out anywhere".
 branch_worktrees() {
-    local list
+    local list common admin wt
     list=$(git -C "$1" worktree list --porcelain 2>/dev/null) || return 1
     awk -v ref="refs/heads/$2" '
         /^worktree / { path = substr($0, 10); n++; next }
         $0 == "branch " ref && n > 1 { print path }' <<< "$list"
+    # A worktree in the middle of a rebase or bisect lists a detached HEAD,
+    # but the branch is still in use there (as git itself treats it).
+    common=$(cd "$1" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" && pwd -P) || return 1
+    for admin in "$common"/worktrees/*/; do
+        [ -f "$admin/gitdir" ] || continue
+        if [ "$(cat "$admin/rebase-merge/head-name" 2>/dev/null)" = "refs/heads/$2" ] \
+           || [ "$(cat "$admin/rebase-apply/head-name" 2>/dev/null)" = "refs/heads/$2" ] \
+           || [ "$(cat "$admin/BISECT_START" 2>/dev/null)" = "$2" ]; then
+            wt=$(cat "$admin/gitdir") || return 1
+            echo "${wt%/.git}"
+        fi
+    done
 }
 
 # Succeeds when directory $1 exists and is reached without any symlink: its
@@ -571,6 +653,249 @@ managed_worktree_reason() {
     if ! is_physical_dir "$path"; then
         echo "reached through a symlink or unresolvable"; return 1
     fi
+}
+
+# Worktree paths a --check run previews as removed (physical paths) or pruned
+# (record paths); the closed-issue branch step treats them as gone.
+WT_WOULD_REMOVE=""
+REMOVED_WORKTREES=""   # physical paths removed in this run
+PRUNE_DONE=""          # repos whose prunable records were already handled
+TMP_PASS_PATHS=""      # physical paths the /tmp clone pass already evaluated
+
+# Reads the worktrees of repo $1 from `git worktree list --porcelain -z`
+# (NUL-safe) into parallel arrays. Index 0 is the main worktree. Fails when
+# git cannot list them, so callers never read an error as "no worktrees".
+load_worktrees() {
+    local raw="$run_dir/worktrees" field i=-1
+    WT_PATH=(); WT_HEAD=(); WT_BARE=(); WT_PRUNABLE=(); WT_COUNT=0
+    if ! git -C "$1" worktree list --porcelain -z > "$raw" 2>/dev/null; then
+        rm -f "$raw"
+        return 1
+    fi
+    while IFS= read -r -d '' field; do
+        case "$field" in
+            "worktree "*)
+                i=$((i + 1))
+                WT_PATH[i]=${field#worktree }; WT_HEAD[i]=""
+                WT_BARE[i]=false; WT_PRUNABLE[i]=false
+                continue ;;
+        esac
+        [ "$i" -ge 0 ] || continue
+        case "$field" in
+            "HEAD "*) WT_HEAD[i]=${field#HEAD } ;;
+            bare) WT_BARE[i]=true ;;
+            prunable|"prunable "*) WT_PRUNABLE[i]=true ;;
+        esac
+    done < "$raw"
+    rm -f "$raw"
+    WT_COUNT=$((i + 1))
+}
+
+# Decides whether the directory of a worktree record git calls prunable is
+# provably gone. git cannot tell a deleted directory from one on a volume that
+# is not mounted right now, so this succeeds only when the deepest existing
+# ancestor of $1 is a real directory reached without any symlink (a dangling
+# symlink may point at an unmounted disk) and, for a path under a mount-style
+# root (/Volumes/<x>, /mnt/<x>, /media/<user>/<x>), that volume is mounted: its
+# mount point is a real directory on a different device from its parent. Any
+# probe that fails counts as "not proven". On failure it prints the reason.
+missing_worktree_reason() {
+    local path="$1" mount="" rest dir dev parent_dev
+    case "$path" in
+        /*) ;;
+        *) echo "relative path"; return 1 ;;
+    esac
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        echo "directory exists"; return 1
+    fi
+    case "$path" in
+        /Volumes/?*) rest=${path#/Volumes/}; mount=/Volumes/${rest%%/*} ;;
+        /mnt/?*) rest=${path#/mnt/}; mount=/mnt/${rest%%/*} ;;
+        /media/?*/?*)
+            rest=${path#/media/}; mount=/media/${rest%%/*}
+            rest=${rest#*/}; mount=$mount/${rest%%/*} ;;
+    esac
+    if [ -n "$mount" ]; then
+        if ! is_physical_dir "$mount" \
+           || ! dev=$(/usr/bin/stat -f %d "$mount" 2>/dev/null) \
+           || ! parent_dev=$(/usr/bin/stat -f %d "${mount%/*}" 2>/dev/null) \
+           || [ -z "$dev" ] || [ "$dev" = "$parent_dev" ]; then
+            echo "volume not mounted: $mount"; return 1
+        fi
+    fi
+    dir=${path%/*}
+    while [ -n "$dir" ] && [ ! -e "$dir" ] && [ ! -L "$dir" ]; do
+        dir=${dir%/*}
+    done
+    if ! is_physical_dir "${dir:-/}"; then
+        echo "${dir:-/} is a symlink or unreadable"; return 1
+    fi
+}
+
+# Drops the records of linked worktrees of repo $1 whose directories are gone.
+# `git worktree prune` has no per-path form, so the repo is pruned only when
+# EVERY prunable record is proven gone (missing_worktree_reason) and has a HEAD
+# commit some branch, remote or tag contains (else pruning would orphan it).
+# Otherwise every record stays and each says why. Locked records are never
+# prunable. Each repo is handled once per run, by whichever phase reaches it
+# first; --check only previews.
+prune_missing_worktrees() {
+    local project="$1" i path reason contained blocker="" paths=()
+    ! grep -qxF -- "$project" <<< "$PRUNE_DONE" || return 0
+    PRUNE_DONE+="$project"$'\n'
+    if ! load_worktrees "$project"; then
+        keep_item "$project" "cannot list worktrees"
+        return 0
+    fi
+    for ((i = 1; i < WT_COUNT; i++)); do
+        [ "${WT_PRUNABLE[i]}" = true ] && [ "${WT_BARE[i]}" = false ] || continue
+        path=${WT_PATH[i]}
+        if ! reason=$(missing_worktree_reason "$path"); then
+            :
+        elif ! contained=$(git -C "$project" for-each-ref --count=1 --format=x --contains "${WT_HEAD[i]}" \
+                           refs/heads refs/remotes refs/tags 2>/dev/null) || [ -z "$contained" ]; then
+            reason="HEAD ${WT_HEAD[i]:-unknown} is on no branch, remote or tag"
+        else
+            paths+=("$path")
+            continue
+        fi
+        keep_item "$path" "prunable worktree record kept: $reason"
+        blocker=$path
+    done
+    [ "${#paths[@]}" -gt 0 ] || return 0
+    if [ -n "$blocker" ]; then
+        for path in "${paths[@]}"; do
+            keep_item "$path" "prunable worktree record kept: repository has an unverified record $blocker"
+        done
+        return 0
+    fi
+    if [ "$CHECK_MODE" = true ]; then
+        for path in "${paths[@]}"; do
+            term_line would_remove "  Would remove" "  [prunable worktree record] $path"
+            record_item would_remove "$path" "prunable worktree record"
+            WT_WOULD_REMOVE+="$path"$'\n'
+        done
+        return 0
+    fi
+    if ! git -C "$project" worktree prune; then
+        step_failed "$project" "git worktree prune"
+        return 0
+    fi
+    if ! load_worktrees "$project"; then
+        step_failed "$project" "list worktrees after prune"
+        return 0
+    fi
+    for path in "${paths[@]}"; do
+        for ((i = 1; i < WT_COUNT; i++)); do
+            [ "${WT_PATH[i]}" != "$path" ] || break
+        done
+        if [ "$i" -lt "$WT_COUNT" ]; then
+            keep_item "$path" "prunable worktree record kept by git"
+        else
+            term_line removed "  Removed" "  [prunable worktree record] $path"
+            record_item removed "$path" "prunable worktree record"
+        fi
+    done
+}
+
+# Succeeds when $1 is exactly (case-sensitively) a REGENERABLE_IGNORED_DIRS name.
+regenerable_name() {
+    local name
+    for name in "${REGENERABLE_IGNORED_DIRS[@]}"; do
+        [ "$1" != "$name" ] || return 0
+    done
+    return 1
+}
+
+# Succeeds when ignored record $2 of worktree $1 (relative, exactly as
+# `git status --ignored=matching` prints it) is a regenerable artifact: the
+# record is itself a directory (ends in "/"), so an ignore pattern matched that
+# directory, it is a real directory and not a symlink, and its own name is in
+# REGENERABLE_IGNORED_DIRS. Any other record (an ignored file, a file inside
+# venv/ ignored by .env or *.key, a directory with another name) fails.
+# Git also prints a directory record that no pattern names when the directory
+# sits inside an ignored directory holding a tracked file (config/ ignored,
+# config/example.yml committed, config/venv/ hand-made), so a record whose
+# parent is ignored fails too, as does one whose parent cannot be checked.
+ignored_path_regenerable() {
+    local wt="$1" rec="$2" path rc=0
+    path=${rec%/}
+    [ "$path" != "$rec" ] && [ -n "$path" ] || return 1
+    regenerable_name "${path##*/}" || return 1
+    [ -d "$wt/$path" ] && [ ! -L "$wt/$path" ] || return 1
+    case "$path" in */*) ;; *) return 0 ;; esac
+    git -C "$wt" check-ignore -q --no-index -- "./${path%/*}" 2>/dev/null || rc=$?
+    [ "$rc" -eq 1 ]   # 0: parent ignored; above 1: git failed. Both keep.
+}
+
+# Prints why worktree $1 holds git-ignored content that may be the only copy
+# and succeeds; fails, printing nothing, when every ignored path is regenerable.
+# Matching mode lists an ignored directory once only when a pattern matches the
+# directory itself, and otherwise each ignored path. A failing git status keeps
+# the worktree.
+unrecoverable_ignored_reason() {
+    local out="$run_dir/ignored" rec
+    if ! git -C "$1" status --porcelain=v1 -z --ignored=matching --untracked-files=all > "$out" 2>/dev/null; then
+        rm -f "$out"
+        echo "could not read ignored files"
+        return 0
+    fi
+    while IFS= read -r -d '' rec; do
+        case "$rec" in
+            '!! '*)
+                ! ignored_path_regenerable "$1" "${rec#!! }" || continue
+                rec="ignored file not regenerable: ${rec#!! }" ;;
+            *) rec="uncommitted changes" ;;
+        esac
+        rm -f "$out"
+        echo "$rec"
+        return 0
+    done < "$out"
+    rm -f "$out"
+    return 1
+}
+
+# After external worktree $1 (a physical path) was removed, removes the parent
+# directories its removal left empty (mktemp-style holders): rmdir only, at
+# most 5 levels. Stops at the first directory that is not empty or not a real
+# directory, a filesystem, volume or temp root, a mount point, a system folder,
+# $HOME or one of its direct children, or a directory that is or contains
+# $HOME, a temp root, any workspace dir, any workspace project or another
+# registered worktree. All are compared by physical path.
+remove_empty_parents() {
+    local dir="${1%/*}" level=0 p other rel slashes dev parent_dev protected=()
+    for p in "$HOME" "${TMPDIR:-/tmp}" /tmp /var/tmp ${PROJECT_DIRS[@]+"${PROJECT_DIRS[@]}"} \
+             ${PROJECT_DIR:+"$PROJECT_DIR"}; do
+        protected+=("$(cd "$p" 2>/dev/null && pwd -P || echo "$p")")
+    done
+    while [ "$level" -lt 5 ] && [ -n "$dir" ]; do
+        level=$((level + 1))
+        is_physical_dir "$dir" || return 0
+        case "${dir%/*}" in ""|/Volumes|/mnt|/media|/Users|/private|/private/var|"${protected[0]}") return 0 ;; esac
+        if ! dev=$(/usr/bin/stat -f %d "$dir" 2>/dev/null) \
+           || ! parent_dev=$(/usr/bin/stat -f %d "${dir%/*}/" 2>/dev/null) \
+           || [ -z "$dev" ] || [ "$dev" != "$parent_dev" ]; then
+            return 0
+        fi
+        case "$dir" in
+            /private/var/folders/*)
+                rel=${dir#/private/var/folders/}
+                slashes=${rel//[!\/]/}
+                [ "${#slashes}" -ge 3 ] || return 0 ;;
+        esac
+        for p in ${protected[@]+"${protected[@]}"} ${PROJECTS[@]+"${PROJECTS[@]}"}; do
+            case "$p" in "$dir"|"$dir"/*) return 0 ;; esac
+        done
+        while IFS= read -r other; do
+            [ -n "$other" ] && [ "$other" != "$1" ] || continue
+            ! grep -qxF -- "$other" <<< "$REMOVED_WORKTREES" || continue
+            case "$other" in "$dir"|"$dir"/*) return 0 ;; esac
+        done <<< "$ACTIVE_WORKTREES"
+        rmdir "$dir" 2>/dev/null || return 0
+        term_line removed "    ✓ Removed" " empty parent $dir"
+        record_item removed "$dir" "empty worktree parent"
+        dir=${dir%/*}
+    done
 }
 
 # Safety: check if any process has open file handles in this directory.
@@ -877,6 +1202,32 @@ remove_item() {
 # =============================================================================
 
 unset CLEAN_ACTIVITY_SNAPSHOT
+# A registered linked worktree of a workspace repository that sits directly in
+# the workspace is not a project: the worktree pass evaluates it as a worktree
+# of that repository. Any other directory whose .git is a file (a
+# --separate-git-dir clone, a submodule-style checkout, a worktree of a repo
+# outside the workspace) stays a project, as before, and the worktree pass
+# reports it as kept. A directory selected with --project stays a project.
+UNREGISTERED_LINKED=()
+if [ "$EXPLICIT_PROJECTS" = false ] && [ "${#PROJECTS[@]}" -gt 0 ]; then
+    registered=""
+    for project in "${PROJECTS[@]}"; do
+        [ -d "$project/.git" ] || continue
+        while IFS= read -r wt; do
+            [ -n "$wt" ] || continue
+            registered+="$(cd "$wt" 2>/dev/null && pwd -P || echo "$wt")"$'\n'
+        done < <(git -C "$project" worktree list --porcelain 2>/dev/null | awk '/^worktree / {print substr($0,10)}')
+    done
+    workspace_projects=()
+    for project in "${PROJECTS[@]}"; do
+        if [ -f "$project/.git" ] && grep -qxF -- "$project" <<< "$registered"; then
+            continue
+        fi
+        [ ! -f "$project/.git" ] || UNREGISTERED_LINKED+=("$project")
+        workspace_projects+=("$project")
+    done
+    PROJECTS=(${workspace_projects[@]+"${workspace_projects[@]}"})
+fi
 if [ "${#PROJECTS[@]}" -gt 0 ]; then
     term_line step "Checking active worktrees"
     discover_active_worktrees
@@ -1071,6 +1422,8 @@ for d in /private/tmp/*/; do
     d="${d%/}"
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     [ -e "$d/.git" ] || continue
+    # The worktree pass leaves what this pass already evaluated to it.
+    if tmp_real=$(cd "$d" 2>/dev/null && pwd -P); then TMP_PASS_PATHS+="$tmp_real"$'\n'; fi
     if [ "$EXPLICIT_PROJECTS" = true ]; then
         keep_item "$d" "temporary clone outside workspace cleanup"
         continue
@@ -1099,8 +1452,8 @@ for d in /private/tmp/*/; do
     fi
 
     # Never delete work that exists nowhere else.
-    if has_unpushed_work "$d"; then
-        keep_item "$d" "uncommitted/unpushed"
+    if reason=$(unpushed_reason "$d"); then
+        keep_item "$d" "$reason"
         continue
     fi
 
@@ -1266,8 +1619,8 @@ echo ""
 term_line step "Git maintenance"
 for project in "${PROJECTS[@]}"; do
     [ -d "$project/.git" ] || continue
+    prune_missing_worktrees "$project"
     if [ "$CHECK_MODE" = false ]; then
-        git -C "$project" worktree prune || step_failed "$project" "git worktree prune"
         git -C "$project" gc --auto || step_failed "$project" "git gc --auto"
     fi
 done
@@ -1286,62 +1639,191 @@ if [ "$RUN_WORKTREES" = true ]; then
 term_line heading "Worktree cleanup"
 echo ""
 
+# Only the closed-issue test needs GitHub. Age-based removal runs without it.
+GH_OK=true
 if ! command -v gh >/dev/null || ! GH_PROMPT_DISABLED=1 timeout 10 gh api user --silent </dev/null >/dev/null 2>&1; then
-    term_line skipped "  Skipped" "  GitHub unavailable or unauthenticated"
-    record_item skipped worktrees "GitHub unavailable or unauthenticated"
+    GH_OK=false
+    term_line skipped "  Skipped" "  closed-issue checks need GitHub (unavailable or unauthenticated)"
+    record_item skipped worktrees "closed-issue checks need GitHub (unavailable or unauthenticated)"
     echo ""
-else
+fi
 
 wt_cleaned=0
 wt_skipped=0
 br_cleaned=0
 tmux_cleaned=0
+WT_SEEN=""
 
-# Decide whether a non-issue worktree is safe to remove.
-# Returns 0 (true) if all safety checks pass; prints the reason and returns 1 otherwise.
-# Args: $1 = project_name, $2 = worktree_dir, $3 = display_label
-#
-# Note: no is_in_active_worktree gate here — these dirs live INSIDE the main
-# checkout by path, so that check matched the main worktree's prefix and made
-# this whole pass inert. The real protection is activity + WIP below.
-worktree_is_stale_and_safe() {
-    local pname="$1"
-    local wt="$2"
-    local label="$3"
-
-    # Recursive: editing files deep in the tree doesn't bump the root mtime,
-    # so root-mtime-only staleness would flag actively-used worktrees.
-    if has_recent_activity_days "$wt" $WORKTREE_AGE_DAYS; then
-        keep_item "$wt" "recent activity"
-        return 1
+# The removal bar for worktree $2 of repo $1, of class $3: "managed" (under
+# <project>/.loom/worktrees or <project>/.claude/worktrees) or "external"
+# (anywhere else). Keeps it, and says why, unless all of these hold:
+#   - an issue-N worktree's issue is CLOSED (needs GitHub; unknown keeps);
+#   - it has been idle >WORKTREE_AGE_DAYS, recursively (activity anywhere in
+#     the tree counts); a closed-issue worktree under a managed root is exempt;
+#   - no process has it open, and it holds no uncommitted or unpushed work;
+#   - nothing git status hides either (unpushed_reason: nested repos,
+#     skip-worktree/assume-unchanged entries, in-progress operations,
+#     per-worktree refs);
+#   - external only: every git-ignored path is an allowlisted directory that an
+#     ignore pattern matches itself (ignored_path_regenerable), since
+#     `git worktree remove` deletes it;
+#   - any lock names an owner process that is gone (release_stale_lock).
+worktree_removable() {
+    local project="$1" wt="$2" class="$3" name="${2##*/}" state reason closed=false
+    if [[ "$name" =~ ^issue-[0-9]+$ ]]; then
+        if [ "$GH_OK" != true ]; then
+            keep_item "$wt" "issue state unknown"
+            return 1
+        fi
+        if ! state=$(cd "$project" && timeout 10 gh issue view "${name#issue-}" --json state --jq '.state' 2>/dev/null); then
+            record_item skipped "$project#${name#issue-}" "issue lookup unavailable"
+            return 1
+        fi
+        if [ "$state" != CLOSED ]; then
+            keep_item "$wt" "issue $state"
+            return 1
+        fi
+        closed=true
     fi
-
+    if [ "$closed" = false ] || [ "$class" = external ]; then
+        if has_recent_activity_days "$wt" "$WORKTREE_AGE_DAYS"; then
+            keep_item "$wt" "recent activity"
+            return 1
+        fi
+    fi
     if has_open_handles "$wt"; then
         keep_item "$wt" "open handles"
         return 1
     fi
-
     # Never delete work that exists nowhere else: uncommitted/untracked files,
     # or commits (with or without an upstream) that no remote ref contains.
-    if has_unpushed_work "$wt"; then
-        keep_item "$wt" "uncommitted/unpushed"
+    if reason=$(unpushed_reason "$wt"); then
+        keep_item "$wt" "$reason"
         return 1
     fi
-
+    if [ "$class" = external ] && reason=$(unrecoverable_ignored_reason "$wt"); then
+        keep_item "$wt" "$reason"
+        return 1
+    fi
+    if [ -f "$wt/.git" ] && ! release_stale_lock "$project" "$wt"; then
+        return 1
+    fi
     return 0
 }
+
+# Evaluates candidate $2 of repo $1, found as $3: "registered" (listed by
+# `git worktree list`, wherever it lives) or "clone" (a full clone under a
+# managed root). The only place this phase removes a worktree.
+evaluate_worktree() {
+    local project="$1" wt="$2" kind="$3" real class reason common size_kib p
+    if [ ! -e "$wt" ] && [ ! -L "$wt" ]; then
+        keep_item "$wt" "missing"
+        wt_skipped=$((wt_skipped + 1))
+        return 0
+    fi
+    if ! real=$(cd "$wt" 2>/dev/null && pwd -P) || [ "$real" != "$wt" ]; then
+        keep_item "$wt" "reached through a symlink or unresolvable"
+        wt_skipped=$((wt_skipped + 1))
+        return 0
+    fi
+    # Evaluated once: another repository's list or the /tmp clone pass may
+    # already have reached the same directory.
+    if grep -qxF -- "$real" <<< "$WT_SEEN$TMP_PASS_PATHS"; then
+        return 0
+    fi
+    WT_SEEN+="$real"$'\n'
+    # Never a selected project or home, and never a directory holding one or
+    # another registered worktree: removing it would take them along.
+    for p in "$HOME" ${PROJECTS[@]+"${PROJECTS[@]}"}; do
+        if [ "$p" = "$real" ]; then
+            keep_item "$wt" "is a workspace project or home"
+            wt_skipped=$((wt_skipped + 1))
+            return 0
+        fi
+    done
+    while IFS= read -r p; do
+        case "$p" in
+            "$real"/?*)
+                keep_item "$wt" "contains another worktree, a project or home"
+                wt_skipped=$((wt_skipped + 1))
+                return 0 ;;
+        esac
+    done <<< "$HOME"$'\n'"$(printf '%s\n' ${PROJECTS[@]+"${PROJECTS[@]}"})"$'\n'"$ACTIVE_WORKTREES"
+    if reason=$(managed_worktree_reason "$project" "$real"); then
+        class=managed
+    elif [ "$reason" = "outside managed roots" ]; then
+        class=external
+    else
+        keep_item "$wt" "$reason"
+        wt_skipped=$((wt_skipped + 1))
+        return 0
+    fi
+    if [ "$kind" = registered ]; then
+        # It must still be a linked worktree of this repository.
+        if [ ! -f "$real/.git" ] \
+           || ! common=$(cd "$real" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" && pwd -P) \
+           || [ "$common" != "$project/.git" ]; then
+            keep_item "$wt" "not a linked worktree of $project"
+            wt_skipped=$((wt_skipped + 1))
+            return 0
+        fi
+    fi
+    if ! worktree_removable "$project" "$real" "$class"; then
+        wt_skipped=$((wt_skipped + 1))
+        return 0
+    fi
+    reason="worktree"
+    [ "$class" = managed ] || reason="external worktree"
+    [ "$kind" = registered ] || reason="stray clone"
+    size_kib=$(get_size_kib "$real") || { step_failed "$real" "measure worktree"; return 0; }
+    echo "  [$reason] $real ($(bytes_to_human "$size_kib"))"
+    if [ "$CHECK_MODE" = true ]; then
+        record_item would_remove "$real" "$reason" "$((size_kib * 1024))"
+        # The branch step uses this list to preview branches removals free.
+        if [ "$kind" = registered ]; then WT_WOULD_REMOVE+="$real"$'\n'; fi
+    elif [ "$kind" = clone ]; then
+        # A full clone that passed the WIP checks above: plain delete is safe.
+        remove_item "$real" "$reason"
+    elif remove_registered_worktree "$project" "$real"; then
+        # No --force and no rm -rf fallback: if git refuses (e.g. files
+        # appeared since the checks), it is left for a future run.
+        record_item removed "$real" "$reason" "$((size_kib * 1024))"
+        REMOVED_WORKTREES+="$real"$'\n'
+        if [ "$class" = external ]; then remove_empty_parents "$real"; fi
+    else
+        wt_skipped=$((wt_skipped + 1))
+        return 0
+    fi
+    wt_cleaned=$((wt_cleaned + 1))
+    return 0
+}
+
+for project in ${UNREGISTERED_LINKED[@]+"${UNREGISTERED_LINKED[@]}"}; do
+    keep_item "$project" "not a registered worktree of a workspace repository"
+    wt_skipped=$((wt_skipped + 1))
+done
 
 for project in "${PROJECTS[@]}"; do
     [ -d "$project/.git" ] || continue
 
-    project_name=$(basename "$project")
     has_worktrees=false
     has_branches=false
-    wt_would_remove=""
 
-    # Walk every subdir under .loom/worktrees/ and .claude/worktrees/.
-    # issue-N dirs use the closed-issue check; everything else uses age-based safety.
+    # git's list is the source of every registered linked worktree, wherever
+    # it lives (managed roots, workspace siblings, other volumes, temp dirs).
+    if load_worktrees "$project"; then
+        listed=("${WT_PATH[@]}")
+        listed_bare=("${WT_BARE[@]}")
+        listed_prunable=("${WT_PRUNABLE[@]}")
+    else
+        keep_item "$project" "cannot list worktrees"
+        listed=()
+    fi
+
+    # The managed roots are also walked for what git does not know about:
+    # stray full clones, and residue of lost registrations (never deleted).
     for worktree_root in "$project/.loom/worktrees" "$project/.claude/worktrees"; do
+        [ "${#listed[@]}" -gt 0 ] || break
         [ -d "$worktree_root" ] || continue
         if ! is_physical_dir "$worktree_root"; then
             keep_item "$worktree_root" "symlinked worktree root"
@@ -1354,11 +1836,15 @@ for project in "${PROJECTS[@]}"; do
                 continue
             fi
             has_worktrees=true
-
-            wt_name=$(basename "$worktree_dir")
-            root_tag=$(basename "$(dirname "$worktree_root")")/$(basename "$worktree_root")
-            label="$root_tag/$wt_name"
-
+            # Registered worktrees, and directories that hold them, are
+            # evaluated below from git's list.
+            holds_registered=false
+            for ((i = 1; i < ${#listed[@]}; i++)); do
+                case "${listed[i]}" in
+                    "$worktree_dir"|"$worktree_dir"/*) holds_registered=true; break ;;
+                esac
+            done
+            [ "$holds_registered" = false ] || continue
             # A dir here that is not a git tree at all is likely the residue
             # of a lost worktree registration — its files may be the only copy
             # of someone's work. Report, never delete.
@@ -1367,72 +1853,24 @@ for project in "${PROJECTS[@]}"; do
                 wt_skipped=$((wt_skipped + 1))
                 continue
             fi
-
-            if echo "$wt_name" | grep -qE '^issue-[0-9]+$'; then
-                # Issue worktree: only remove if the corresponding issue is CLOSED,
-                # and never with open handles or work that exists nowhere else.
-                issue_num="${wt_name#issue-}"
-                issue_state=$(cd "$project" && timeout 10 gh issue view "$issue_num" --json state --jq '.state' 2>/dev/null) || { record_item skipped "$project#$issue_num" "issue lookup unavailable"; continue; }
-
-                if [ "$issue_state" != "CLOSED" ]; then
-                    keep_item "$worktree_dir" "issue $issue_state"
-                    wt_skipped=$((wt_skipped + 1))
-                    continue
-                fi
-
-                if has_open_handles "$worktree_dir"; then
-                    keep_item "$worktree_dir" "open handles"
-                    wt_skipped=$((wt_skipped + 1))
-                    continue
-                fi
-
-                if has_unpushed_work "$worktree_dir"; then
-                    keep_item "$worktree_dir" "uncommitted/unpushed"
-                    wt_skipped=$((wt_skipped + 1))
-                    continue
-                fi
-
-                echo "  [CLOSED] $project_name $label"
-            else
-                if ! worktree_is_stale_and_safe "$project_name" "$worktree_dir" "$label"; then
-                    wt_skipped=$((wt_skipped + 1))
-                    continue
-                fi
-                echo "  [STALE] $project_name $label"
-            fi
-
-            if [ -f "$worktree_dir/.git" ] && ! release_stale_lock "$project" "$worktree_dir"; then
+            if [ ! -d "$worktree_dir/.git" ]; then
+                keep_item "$worktree_dir" "linked worktree not registered with this repository"
                 wt_skipped=$((wt_skipped + 1))
                 continue
             fi
-            size_kib=$(get_size_kib "$worktree_dir") || { step_failed "$worktree_dir" "measure worktree"; continue; }
-            if [ "$CHECK_MODE" = false ]; then
-                worktree_abs="$(cd "$worktree_dir" && pwd -P)"
-                if [ -f "$worktree_dir/.git" ]; then
-                    # Registered worktree: no --force and no rm -rf fallback —
-                    # if git refuses (e.g. files appeared between our checks
-                    # and now), leave it for a future run.
-                    if remove_registered_worktree "$project" "$worktree_abs"; then
-                        record_item removed "$worktree_dir" "worktree" "$((size_kib * 1024))"
-                    else
-                        wt_skipped=$((wt_skipped + 1))
-                        continue
-                    fi
-                else
-                    # Stray full clone stuffed under the worktree root — it
-                    # passed the WIP checks above, so plain delete is safe.
-                    remove_item "$worktree_dir" "stray clone"
-                fi
-            else
-                record_item would_remove "$worktree_dir" "worktree" "$((size_kib * 1024))"
-                # Physical path (managed_worktree_reason checked it), the same
-                # path a live run hands to `git worktree remove`. The branch
-                # step uses this list to preview branches those removals free.
-                [ -f "$worktree_dir/.git" ] && wt_would_remove+="$worktree_dir"$'\n'
-            fi
-            wt_cleaned=$((wt_cleaned + 1))
+            evaluate_worktree "$project" "$worktree_dir" clone
         done
     done
+
+    # Index 0 is the main worktree: never a candidate. Neither are bare
+    # entries. Prunable records (directory gone) are handled by
+    # prune_missing_worktrees, which proves they are not on an unmounted volume.
+    for ((i = 1; i < ${#listed[@]}; i++)); do
+        [ "${listed_bare[i]}" = false ] && [ "${listed_prunable[i]}" = false ] || continue
+        has_worktrees=true
+        evaluate_worktree "$project" "${listed[i]}" registered
+    done
+    prune_missing_worktrees "$project"
 
     # Clean feature branches for closed issues (feature/issue-*)
     branches=$(cd "$project" && git branch 2>/dev/null | grep "feature/issue-" | sed 's/^[*+ ]*//' || true)
@@ -1445,6 +1883,10 @@ for project in "${PROJECTS[@]}"; do
                 continue
             fi
 
+            if [ "$GH_OK" != true ]; then
+                keep_item "$project:$branch" "issue state unknown"
+                continue
+            fi
             issue_state=$(cd "$project" && timeout 10 gh issue view "$issue_num" --json state --jq '.state' 2>/dev/null) || { record_item skipped "$project#$issue_num" "issue lookup unavailable"; continue; }
 
             if [ "$issue_state" = "CLOSED" ]; then
@@ -1465,13 +1907,15 @@ for project in "${PROJECTS[@]}"; do
                 held=""
                 while IFS= read -r holder; do
                     [ -n "$holder" ] || continue
-                    # --check removed nothing. A holder the worktree pass
-                    # previewed as would_remove (same physical path, as git
-                    # matches it) is gone by now in a live run.
-                    if [ "$CHECK_MODE" = true ] \
-                       && holder_abs=$(cd "$holder" 2>/dev/null && pwd -P) \
-                       && grep -qxF -- "$holder_abs" <<< "$wt_would_remove"; then
-                        continue
+                    # --check removed nothing. A holder previewed as removed
+                    # (same physical path, as git matches it) or as a pruned
+                    # record (its directory is gone, so its recorded path) is
+                    # gone by now in a live run.
+                    if [ "$CHECK_MODE" = true ]; then
+                        holder_abs=$(cd "$holder" 2>/dev/null && pwd -P) || holder_abs=$holder
+                        if grep -qxF -- "$holder_abs" <<< "$WT_WOULD_REMOVE"; then
+                            continue
+                        fi
                     fi
                     held=$holder
                     break
@@ -1498,6 +1942,7 @@ done
 echo ""
 
 # Clean Loom tmux sessions (loom-*)
+if [ "$GH_OK" = true ]; then
 term_line step "Loom tmux sessions"
 if [ "$EXPLICIT_PROJECTS" = true ] || [ "$PHASE" = "--worktrees-only" ] || [ ! -t 0 ]; then
     record_item skipped tmux "global sessions omitted from scoped or unattended runs"
@@ -1509,12 +1954,11 @@ elif command -v tmux >/dev/null; then
         else step_failed "$session" "stop tmux session"; fi
     done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null)
 fi
+fi  # tmux sessions need the same GitHub gate as before
 
 echo "  Worktrees removed: $wt_cleaned  Branches deleted: $br_cleaned"
 [ $wt_skipped -gt 0 ] && echo "  Worktrees kept (open/uncommitted): $wt_skipped"
 echo ""
-
-fi  # gh CLI check
 
 fi  # worktree phase
 
