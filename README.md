@@ -71,18 +71,21 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
    git-ignored files, which the WIP check cannot see. A worktree outside
    `.loom/worktrees` and `.claude/worktrees` may be one a person made, whose
    ignored `.env` or data file is the only copy, so it is kept unless every
-   ignored path git reports is either a directory git reports as ignored
-   *itself* whose name is exactly one of `node_modules`, `target`, `.venv`,
-   `venv`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`,
-   `.next`, `.lake` or `.gradle`, or a path inside a directory with such a name
-   that holds no tracked file at all and whose contents git ignores as a whole
-   (a self-ignoring `.venv` whose own `.gitignore` is `*`, or a pattern like
-   `lib/*`). An ignored file inside an ordinary tracked folder that happens to
-   be called `venv` or `target`, an ignored file in an un-ignored `venv/` that
-   only its own pattern (`.env`, `*.key`) ignores, an ignored
-   *file* (or symlink) with one of those names, and anything ignored by a
-   global or `.git/info/exclude` pattern elsewhere all keep the worktree. The
-   `Kept` line names the first such path
+   path that `git status --ignored=matching` reports as ignored is a
+   directory that an ignore pattern matched *itself* (from any `.gitignore`,
+   `.git/info/exclude` or `core.excludesFile`), is a real directory and not a
+   symlink, and is named exactly `node_modules`, `target`, `.venv`, `venv`,
+   `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.next`,
+   `.lake` or `.gradle`. Any other ignored path keeps the worktree, and the
+   `Kept` line names the first one: an ignored file, including one inside a
+   `venv/` (`venv/.env` under `.env`, or under a whitelist-style `*` / `!*/`
+   `.gitignore`), and a directory with any other name. Two cases keep more
+   than strictly needed: a build directory ignored only from inside itself (a
+   `.venv` whose only rule is its own `.gitignore` containing `*`), and a
+   `__pycache__/` matched only by a `*.pyc` pattern. By design, a hand-made
+   file inside a directory that a pattern does match (a root `node_modules/`
+   or `/target`, or a broad `*` that also matches `venv` itself) goes with the
+   worktree, which is why `build` and `dist` are not on the list
 10. **Unmounted volumes** — git calls a worktree "prunable" when its directory
     is missing, and cannot tell a deleted directory from a disconnected disk.
     A repo's records are pruned only when every missing path is proven gone:

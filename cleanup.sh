@@ -63,10 +63,10 @@ LAKE_AGE_DAYS=${CLEAN_LAKE_AGE_DAYS:-7}
 # The only list that governs removing a linked worktree OUTSIDE the managed
 # roots (.loom/worktrees, .claude/worktrees). `git worktree remove` without
 # --force deletes git-ignored files, and the WIP check cannot see them, so such
-# a worktree is kept unless every ignored path is a directory git reports as
-# ignored itself with one of these exact names, or lies under a directory with
-# such a name that holds no tracked file and whose contents git ignores as a
-# whole (see ignored_path_regenerable).
+# a worktree is kept unless every ignored path git reports (matching mode) is
+# a directory an ignore pattern matched itself, with one of these exact names
+# (see ignored_path_regenerable). A .venv ignored only by its own "*"
+# .gitignore, or a __pycache__/ only by "*.pyc", therefore keeps its worktree.
 # Generic names like build/ and dist/ are deliberately absent: a hand-made
 # file inside an ignored directory is invisible to git status.
 readonly REGENERABLE_IGNORED_DIRS=(node_modules target .venv venv __pycache__ .pytest_cache
@@ -139,8 +139,7 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Never with a nested repository, skip-worktree/assume-unchanged files,"
     echo "    an in-progress rebase/merge/cherry-pick/bisect or per-worktree refs"
     echo "  • Outside .loom/worktrees and .claude/worktrees, also only if every ignored"
-    echo "    path is an ignored directory (or inside one with no tracked files whose"
-    echo "    contents git ignores as a whole) named:"
+    echo "    path is a directory that an ignore pattern matches itself, named:"
     echo "${REGENERABLE_IGNORED_DIRS[*]}" | fold -s -w 66 | sed 's/ *$//; s/^/      /'
     echo "    then the parent directories that removal emptied (rmdir only)"
     echo "  • Feature branches for closed issues (feature/issue-*)"
@@ -808,62 +807,25 @@ regenerable_name() {
     return 1
 }
 
-# Succeeds when git lists any tracked file under directory $2 of worktree $1,
-# or when it cannot tell. Runs in a subshell (pipefail stays local).
-tracked_under() (
-    set -o pipefail
-    n=$(git -C "$1" --literal-pathspecs ls-files -z -- "$2" | wc -c) || exit 0
-    [ "$((n))" -gt 0 ]
-)
-
-# Succeeds when git ignores the contents of directory $2 of worktree $1 as a
-# whole: a made-up file name directly inside it is ignored (a self-ignoring
-# .venv whose .gitignore is "*", or a pattern like lib/*). An individually
-# ignored file (venv/.env under ".env") does not make its directory qualify.
-# The probe name has no leading dot, so a ".*" pattern cannot match it, and it
-# is never created. The "./" prefix keeps a leading ":" from reading as
-# pathspec magic (check-ignore rejects --literal-pathspecs). Any git error
-# (status other than 0 or 1) fails.
-contents_ignored() {
-    git -C "$1" check-ignore -q --no-index -- \
-        "./$2/clean-probe-$RANDOM$RANDOM$RANDOM" 2>/dev/null
-}
-
-# Succeeds when ignored record $2 of worktree $1 (relative, as git status
-# prints it) is a regenerable artifact. Only two shapes qualify:
-#   - git reports the directory itself as ignored (a record ending in "/")
-#     and its own name is in REGENERABLE_IGNORED_DIRS;
-#   - the record lies under a directory with such a name that holds no
-#     tracked file at all and whose contents git ignores as a whole
-#     (contents_ignored), so it is an artifact directory, not source.
-# The directory must be a real directory, not a symlink. An ignored file in an
-# ordinary tracked folder that happens to be called venv or target, an ignored
-# file in an un-ignored venv/ that only its own pattern (.env, *.key) ignores,
-# and an ignored file named like an artifact directory, never qualify.
+# Succeeds when ignored record $2 of worktree $1 (relative, exactly as
+# `git status --ignored=matching` prints it) is a regenerable artifact: the
+# record is itself a directory (ends in "/"), so an ignore pattern matched that
+# directory, it is a real directory and not a symlink, and its own name is in
+# REGENERABLE_IGNORED_DIRS. Any other record (an ignored file, a file inside
+# venv/ ignored by .env or *.key, a directory with another name) fails.
 ignored_path_regenerable() {
-    local wt="$1" rec="$2" path rest comp prefix=""
+    local wt="$1" rec="$2" path
     path=${rec%/}
-    if [ "$path" != "$rec" ] && regenerable_name "${path##*/}" \
-       && [ -d "$wt/$path" ] && [ ! -L "$wt/$path" ]; then
-        return 0
-    fi
-    rest=$path
-    while [[ "$rest" == */* ]]; do
-        comp=${rest%%/*}
-        rest=${rest#*/}
-        prefix=${prefix:+$prefix/}$comp
-        regenerable_name "$comp" || continue
-        [ -d "$wt/$prefix" ] && [ ! -L "$wt/$prefix" ] || continue
-        ! tracked_under "$wt" "$prefix" || continue
-        ! contents_ignored "$wt" "$prefix" || return 0
-    done
-    return 1
+    [ "$path" != "$rec" ] && [ -n "$path" ] || return 1
+    regenerable_name "${path##*/}" || return 1
+    [ -d "$wt/$path" ] && [ ! -L "$wt/$path" ]
 }
 
 # Prints why worktree $1 holds git-ignored content that may be the only copy
 # and succeeds; fails, printing nothing, when every ignored path is regenerable.
-# Matching mode lists an ignored directory once when a pattern names it, and
-# otherwise each ignored file. A failing git status keeps the worktree.
+# Matching mode lists an ignored directory once only when a pattern matches the
+# directory itself, and otherwise each ignored path. A failing git status keeps
+# the worktree.
 unrecoverable_ignored_reason() {
     local out="$run_dir/ignored" rec
     if ! git -C "$1" status --porcelain=v1 -z --ignored=matching --untracked-files=all > "$out" 2>/dev/null; then
@@ -1695,8 +1657,9 @@ WT_SEEN=""
 #   - nothing git status hides either (unpushed_reason: nested repos,
 #     skip-worktree/assume-unchanged entries, in-progress operations,
 #     per-worktree refs);
-#   - external only: every git-ignored path is regenerable under the strict
-#     rule of ignored_path_regenerable, since `git worktree remove` deletes it;
+#   - external only: every git-ignored path is an allowlisted directory that an
+#     ignore pattern matches itself (ignored_path_regenerable), since
+#     `git worktree remove` deletes it;
 #   - any lock names an owner process that is gone (release_stale_lock).
 worktree_removable() {
     local project="$1" wt="$2" class="$3" name="${2##*/}" state reason closed=false

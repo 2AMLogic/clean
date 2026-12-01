@@ -479,10 +479,9 @@ class Fleet(unittest.TestCase):
         # wt66 sits in wt65's ignored, regenerable node_modules/: removing
         # wt65 would take wt66 and its ignored file along.
         (cases[66][0] / "secret.txt").write_text("only copy")
-        for d in ("node_modules/pkg", "crate/target/debug", ".venv/bin"):
+        for d in ("node_modules/pkg", "crate/target/debug"):
             (cases[53][0] / d).mkdir(parents=True)
             (cases[53][0] / d / "f").write_text("artifact")
-        (cases[53][0] / ".venv/.gitignore").write_text("*\n")  # as uv writes it
         (cases[54][0] / "target").write_text("a file named like an artifact directory")
         (cases[63][0] / "build").write_text("build/ is not on the allowlist")
         (cases[55][0] / "notes.txt").write_text("work in progress")
@@ -689,59 +688,83 @@ class Fleet(unittest.TestCase):
             self.assertNotIn(str(ws2), status)
             self.assertTrue(ws2.is_dir())
 
-    def test_listed_directory_counts_only_when_git_ignores_it_as_a_whole(self):
+    def test_only_an_ignored_allowlisted_directory_itself_is_regenerable(self):
         git, holder = self.closed_issue_repo()
-        (self.project / ".gitignore").write_text(".env\n*.key\nnode_modules/\na/venv/*\n!a/venv/notes.txt\n")
+        (self.project / ".gitignore").write_text(
+            ".env\n*.key\nnode_modules/\ntarget/\na/venv/*\n!a/venv/notes.txt\n")
         (self.project / "x").mkdir()
         (self.project / "x/.gitignore").write_text(".*\n!.gitignore\n")
         git(self.project, "add", ".gitignore", "x/.gitignore")
         git(self.project, "commit", "-q", "-m", "ignore rules")
         git(self.project, "push", "-q", "origin", "main")
+        git(self.project, "config", "extensions.worktreeConfig", "true")
         ext = self.root / "ext"
-        cases = {  # n: (worktree, Kept reason fragment)
-            # venv/ and .venv/ are not ignored; only their files are, one by one.
-            150: (ext / "wt150", "ignored file not regenerable: venv/.env"),
-            151: (ext / "wt151", "ignored file not regenerable: .venv/prod.key"),
-            152: (ext / "wt152", "ignored file not regenerable: a/b/venv/.env"),
-            # A ".*" pattern ignores any dot name in venv/, not its contents.
-            155: (ext / "wt155", "ignored file not regenerable: x/venv/.env"),
-            # Contents ignored as a whole, but a negation leaves a file untracked.
-            153: (ext / "wt153", "uncommitted/unpushed"),
-            154: (ext / "wt154", "uncommitted/unpushed"),
+        whitelist = "*\n!*/\n!*.py\n!.gitignore\n"
+
+        def ign(path):
+            return f"ignored file not regenerable: {path}"
+
+        cases = {  # n: (Kept reason, own .gitignore or None, files) for ext/wt<n>
+            # B6: a broad pattern ignores files in venv/, never venv/ itself.
+            170: (ign("venv/.env"), whitelist + "!*.md\n", ("venv/.env", "venv/creds.json")),
+            171: (ign("tools/venv/deploy.key"), whitelist, ("tools/venv/deploy.key",)),
+            172: (ign("venv/keep/my.key"), "venv/*\n!venv/keep/\n*.key\n", ("venv/keep/my.key",)),
+            173: (ign("venv/my-notes"), "*-*\n", ("venv/prod-key", "venv/my-notes")),
+            174: (ign("venv/prod-key"), None, ("venv/prod-key",)),  # *-* in core.excludesFile
+            175: (ign("venv/backup2"), "*[0-9]\n", ("venv/backup2",)),
+            # B4: venv/ and .venv/ are not ignored; only their files are.
+            150: (ign("venv/.env"), None, ("venv/.env",)),
+            151: (ign(".venv/prod.key"), None, (".venv/prod.key",)),
+            152: (ign("a/b/venv/.env"), None, ("a/b/venv/.env",)),
+            155: (ign("x/venv/.env"), None, ("x/venv/.env",)),  # ".*" in x/.gitignore
+            # Contents ignored, but a negation leaves a file untracked.
+            153: ("uncommitted/unpushed", None, (".venv/keep.txt", ".venv/lib/site.py")),
+            154: ("uncommitted/unpushed", None, ("a/venv/notes.txt", "a/venv/pkg/f")),
+            # Documented cost: ignored only from inside itself, or file by file.
+            160: (ign(".venv/.gitignore"), None, (".venv/lib/site.py",)),
+            161: (ign("src/__pycache__/a.pyc"), "*.pyc\n", ("src/__pycache__/a.pyc",)),
+            # A symlink with an allowlisted name, and a nested repo in node_modules/.
+            162: (ign("node_modules"), "node_modules\n", ()),
+            163: ("nested repository: node_modules/pkg", None, ()),
         }
-        for n, (wt, _) in cases.items():
-            holder(n, wt)
-        files = {150: "venv/.env", 151: ".venv/prod.key", 152: "a/b/venv/.env",
-                 153: ".venv/keep.txt", 154: "a/venv/notes.txt", 155: "x/venv/.env"}
         data = []
-        for n, f in files.items():
-            (cases[n][0] / f).parent.mkdir(parents=True, exist_ok=True)
-            (cases[n][0] / f).write_text("only copy")
-            data.append(cases[n][0] / f)
-        # 150 and 151 hold nothing else in the listed directory.
-        self.assertEqual(sorted(os.listdir(cases[150][0] / "venv")), [".env"])
-        self.assertEqual(sorted(os.listdir(cases[151][0] / ".venv")), ["prod.key"])
-        wt = cases[153][0]  # a self-ignoring .venv that re-includes one file
-        (wt / ".venv/.gitignore").write_text("*\n!keep.txt\n")
-        (wt / ".venv/lib").mkdir()
-        (wt / ".venv/lib/site.py").write_text("artifact")
-        wt = cases[154][0]  # a/venv/* ignores the contents, !a/venv/notes.txt does not
-        (wt / "a/venv/pkg").mkdir()
-        (wt / "a/venv/pkg/f").write_text("artifact")
-        # Positive: a self-ignoring .venv (its own "*"), a root-ignored
-        # node_modules/ and a venv/ under a/venv/* are still regenerable.
-        ok = ext / "wt160"
-        holder(160, ok)
-        (ok / ".venv/lib").mkdir(parents=True)
-        (ok / ".venv/.gitignore").write_text("*\n")
-        (ok / ".venv/pyvenv.cfg").write_text("home = /usr/bin\n")
-        (ok / ".venv/lib/site.py").write_text("artifact")
-        (ok / "node_modules/pkg").mkdir(parents=True)
-        (ok / "node_modules/pkg/index.js").write_text("artifact")
-        (ok / "a/venv/pkg").mkdir(parents=True)  # contents ignored by a/venv/*
-        (ok / "a/venv/pkg/f").write_text("artifact")
+        for n, (_, gitignore, files) in cases.items():
+            wt = ext / f"wt{n}"
+            holder(n, wt)
+            if gitignore is not None:  # this branch's own rules, on its remote
+                (wt / ".gitignore").write_text(gitignore)
+                git(wt, "add", "-f", ".gitignore")
+                git(wt, "commit", "-q", "-m", "own ignore rules")
+                git(wt, "push", "-q", "origin", f"feature/issue-{n}")
+            for f in files:
+                (wt / f).parent.mkdir(parents=True, exist_ok=True)
+                (wt / f).write_text("only copy")
+                data.append(wt / f)
+        (self.root / "excludes").write_text("*-*\n")
+        git(ext / "wt174", "config", "--worktree", "core.excludesFile", str(self.root / "excludes"))
+        (ext / "wt153/.venv/.gitignore").write_text("*\n!keep.txt\n")
+        (ext / "wt160/.venv/.gitignore").write_text("*\n")  # as uv writes it
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "data").write_text("behind a symlink")
+        (ext / "wt162/node_modules").symlink_to(outside, target_is_directory=True)
+        data.append(outside / "data")
+        nested = ext / "wt163/node_modules/pkg"
+        nested.mkdir(parents=True)
+        git(nested, "init", "-q")
+        (nested / "local.txt").write_text("only copy")
+        git(nested, "add", "local.txt")
+        git(nested, "commit", "-q", "-m", "local-only commit")
+        data.append(nested / "local.txt")
+        # Positive: directories a pattern names, wherever they sit.
+        ok = ext / "wt165"
+        holder(165, ok)
+        for d in ("node_modules/pkg", "target/debug", "crate/target/debug"):
+            (ok / d).mkdir(parents=True)
+            (ok / d / "f").write_text("artifact")
         self.backdate(ext)
-        self.assert_kept_with_data(cases, data, removed=[(ok, "external worktree")])
+        kept = {n: (ext / f"wt{n}", reason) for n, (reason, _, _) in cases.items()}
+        self.assert_kept_with_data(kept, data, removed=[(ok, "external worktree")])
 
     def test_prunable_records_are_proven_gone_before_pruning(self):
         git, holder = self.closed_issue_repo()
