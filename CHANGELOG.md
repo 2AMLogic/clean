@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A full clone directly under `/private/tmp` gets the same ignored-file check as a worktree there. A clone whose only ignored content is a build-output directory such as `node_modules/` or `target/` is still removed; one holding an ignored file such as `.env`, or an ignored directory with another name such as `dist/` or `build/`, is now kept, and the reason names the path. Some clones removed before are now kept. (#51)
+- A locked worktree directly under `/private/tmp` is kept, with the lock reason, in `--check` as in a live run, and the closed-issue branch it holds is reported kept. Only a lock whose owner process is gone is released, in a live run. A worktree there whose parent repository cannot be found is kept instead of failing the run. (#51)
+
 ## [0.6.0] - 2026-11-30
 
 ### Added
