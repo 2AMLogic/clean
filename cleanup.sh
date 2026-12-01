@@ -1353,14 +1353,30 @@ def matches(path):
         except OSError:
             seen[path] = []
     return seen[path] if path not in names else [path] + seen[path]
+def hops(link):
+    # Every hop of the chain, as the no-python3 path follows it: a project
+    # holding a link in the middle (node_modules/.bin) runs the CLI too.
+    # Relative targets join the directory holding the link, unnormalised so a
+    # ".." after a symlinked directory still means what the OS takes it to;
+    # dangling targets are kept; at most 40 further hops, so a cycle ends.
+    path, count = link, -1
+    while count < 40:
+        try:
+            path = os.path.join(os.path.dirname(path), os.readlink(path))
+        except OSError:
+            break
+        yield path
+        count += 1
+    # Resolved too, for ancestors reached through symlinked directories.
+    yield os.path.realpath(link)
 with os.scandir(sys.argv[1]) as entries:
     for link in entries:
         if link.is_symlink():
-            parent = os.path.realpath(link.path)
-            while parent != "/":
-                for found in matches(parent):
-                    print("linked\t" + found)
-                parent = os.path.dirname(parent)
+            for parent in hops(link.path):
+                while parent != "/" and parent:
+                    for found in matches(parent):
+                        print("linked\t" + found)
+                    parent = os.path.dirname(parent)
 PYLINKS
 )"$'\n'
         else
