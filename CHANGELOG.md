@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Opt-in pruning of Codex session history: `[retention] codex_sessions_days = N` (7 or more) in the config file removes `rollout-*.jsonl` files older than N days from the dated directories under `~/.codex/sessions`, keeping open, hard-linked and recent files, and removes date directories it empties. Off by default; skipped in `--project` runs. The report suggests a setting for each large agent-history store. (#32)
 - Old versioned tool installs under `~/.loom/opt/<tool>-<version>` are removed when they are unreferenced, lower than the referenced version, idle for 30 days and not in use. The rollback copy is kept unless `--aggressive`. Each version keeps its `xdg/data` and `xdg/state`. See [Versioned tool installs](README.md#versioned-tool-installs). (#31)
 
 ### Changed

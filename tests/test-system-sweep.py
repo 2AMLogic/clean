@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -753,6 +754,220 @@ class VersionedInstallTests(unittest.TestCase):
                             for name, (status, _, _) in baseline.items():
                                 if status == "kept":
                                     self.assertEqual(records[name][0], "kept", name)
+
+
+class SessionHistoryTests(unittest.TestCase):
+    """[retention] codex_sessions_days on a fixture HOME only."""
+
+    OLD = 40 * 86400
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name).resolve()
+        self.home = self.temp / "home"
+        self.codex = self.home / ".codex"
+        self.root = self.codex / "sessions"
+        self.root.mkdir(parents=True)
+        self.processes = mock.Mock()
+        self.processes.busy.return_value = ""
+        self.events = self.temp / "events"
+        env = mock.patch.dict(os.environ, {"CLEAN_EVENT_FILE": str(self.events),
+                                           "HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.capture = io.StringIO()
+        output = contextlib.redirect_stdout(self.capture)
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+
+    def file(self, rel, old=True, data="x" * 100):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data)
+        if old:
+            stamp = time.time() - self.OLD
+            os.utime(path, (stamp, stamp))
+        return path
+
+    def tree(self):
+        result = set()
+        for root, dirs, files in os.walk(self.home):
+            for name in dirs + files:
+                result.add(os.path.relpath(os.path.join(root, name), self.home))
+        return result
+
+    def recorded(self):
+        if not self.events.exists():
+            return []
+        fields = self.events.read_bytes().split(b"\0")[:-1]
+        return [tuple(os.fsdecode(f) for f in fields[i:i + 4]) for i in range(0, len(fields), 4)]
+
+    def run_step(self, preview, days=30):
+        system_sweep.session_history(preview, self.processes, days)
+
+    def fixture(self):
+        self.old = self.file("2025/01/02/rollout-2025-01-02T10-00-00-a.jsonl")
+        self.old2 = self.file("2025/01/03/rollout-2025-01-03T10-00-00-b.jsonl.gz")
+        self.new = self.file("2025/01/03/rollout-2025-01-03T11-00-00-c.jsonl", old=False)
+        self.open = self.file("2025/02/01/rollout-2025-02-01T10-00-00-d.jsonl")
+        self.other = self.file("2025/02/01/notes.jsonl")
+        self.sqlite = self.file("2025/02/01/rollout-x.sqlite")
+        self.index = self.file("session_index.jsonl")
+        self.loose = self.file("rollout-loose.jsonl")  # outside the dated layout
+        self.badday = self.file("2025/02/99/rollout-2025-02-99-e.jsonl")
+        self.linked = self.file("2025/03/01/rollout-2025-03-01-f.jsonl")
+        os.link(self.linked, self.temp / "elsewhere")
+        outside = self.temp / "outside"
+        outside.mkdir()
+        target = outside / "rollout-2025-03-02-g.jsonl"
+        target.write_text("outside")
+        stamp = time.time() - self.OLD
+        os.utime(target, (stamp, stamp))
+        (self.root / "2025/03/02").mkdir(parents=True)
+        (self.root / "2025/03/02/rollout-2025-03-02-g.jsonl").symlink_to(target)
+        (self.root / "2025/03/03").symlink_to(outside, target_is_directory=True)
+        for name in ("auth.json", "config.toml", "history.jsonl", "session_index.jsonl",
+                     "thread_history_1.sqlite", "thread_history_1.sqlite-wal"):
+            path = self.codex / name
+            path.write_text("keep")
+            os.utime(path, (stamp, stamp))
+        self.processes.busy.side_effect = lambda path: "open handles" if Path(path) == self.open else ""
+        self.target = target
+
+    def test_check_mode_reports_and_changes_nothing(self):
+        self.fixture()
+        before = self.tree()
+        self.run_step(preview=True)
+        self.assertEqual(self.tree(), before)
+        events = self.recorded()
+        would = [e for e in events if e[0] == "would_remove"]
+        self.assertEqual(len(would), 1)
+        self.assertEqual(would[0][2], "2 rollout files older than 30 days")
+        self.assertEqual(int(would[0][3]), sum(p.stat().st_blocks * 512 for p in (self.old, self.old2)))
+        kept = {e[2] for e in events if e[0] == "kept"}
+        self.assertIn("1 rollout files, recent", kept)
+        self.assertIn("1 rollout files, open", kept)
+        self.assertIn("1 rollout files, hard-linked elsewhere", kept)
+        self.assertFalse(any(e[0] == "removed" for e in events))
+
+    def test_clean_mode_removes_only_old_unopened_rollouts(self):
+        self.fixture()
+        before = self.tree()
+        self.run_step(preview=False)
+        gone = before - self.tree()
+        self.assertEqual(gone, {".codex/sessions/2025/01/02",
+                                ".codex/sessions/2025/01/02/rollout-2025-01-02T10-00-00-a.jsonl",
+                                ".codex/sessions/2025/01/03/rollout-2025-01-03T10-00-00-b.jsonl.gz"})
+        for path in (self.new, self.open, self.other, self.sqlite, self.index, self.loose,
+                     self.badday, self.linked, self.target):
+            self.assertTrue(path.exists(), path)
+        self.assertTrue((self.root / "2025/03/02/rollout-2025-03-02-g.jsonl").is_symlink())
+        self.assertTrue(self.root.is_dir())
+        for name in ("auth.json", "config.toml", "history.jsonl", "session_index.jsonl",
+                     "thread_history_1.sqlite", "thread_history_1.sqlite-wal"):
+            self.assertEqual((self.codex / name).read_text(), "keep")
+        removed = [e for e in self.recorded() if e[0] == "removed"]
+        self.assertEqual(len(removed), 1)
+        self.assertEqual(removed[0][2], "2 rollout files older than 30 days")
+        self.assertGreater(int(removed[0][3]), 0)
+
+    def test_emptied_date_directories_go_but_sessions_stays(self):
+        self.file("2024/12/31/rollout-a.jsonl")
+        self.file("2024/11/30/rollout-b.jsonl")
+        (self.root / "2023/01/01").mkdir(parents=True)  # empty already: not ours to remove
+        self.run_step(preview=False)
+        self.assertEqual(sorted(os.listdir(self.root)), ["2023"])
+        self.assertTrue((self.root / "2023/01/01").is_dir())
+        # Everything emptied, root kept.
+        self.file("2022/01/01/rollout-c.jsonl")
+        (self.root / "2023/01/01").rmdir()
+        (self.root / "2023/01").rmdir()
+        (self.root / "2023").rmdir()
+        self.run_step(preview=False)
+        self.assertTrue(self.root.is_dir())
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_failed_snapshot_keeps_everything(self):
+        self.fixture()
+        before = self.tree()
+        self.processes.busy.side_effect = OSError("incomplete lsof scan")
+        self.run_step(preview=False)
+        self.assertEqual(self.tree(), before)
+        events = self.recorded()
+        self.assertEqual([e[0] for e in events], ["kept"])
+        self.assertIn("process snapshot unavailable: incomplete lsof scan", events[0][2])
+
+    def test_snapshot_failing_midway_keeps_the_rest(self):
+        self.file("2025/01/01/rollout-a.jsonl")
+        self.file("2025/01/02/rollout-b.jsonl")
+        calls = []
+
+        def busy(path):
+            calls.append(path)
+            if len(calls) > 1:
+                raise OSError("lsof timed out")
+            return ""
+        self.processes.busy.side_effect = busy
+        self.run_step(preview=False)
+        self.assertTrue((self.root / "2025/01/01/rollout-a.jsonl").exists())
+        self.assertTrue((self.root / "2025/01/02/rollout-b.jsonl").exists())
+        kept = [e for e in self.recorded() if e[0] == "kept"]
+        self.assertIn("process snapshot unavailable: lsof timed out", kept[0][2])
+
+    def test_symlinked_root_or_codex_is_refused(self):
+        real = self.temp / "real-sessions"
+        target = real / "2025/01/01/rollout-a.jsonl"
+        target.parent.mkdir(parents=True)
+        target.write_text("x")
+        os.utime(target, (1, 1))
+        self.root.rmdir()
+        self.root.symlink_to(real, target_is_directory=True)
+        self.run_step(preview=False)
+        self.assertTrue(target.exists())
+        self.assertEqual(self.recorded()[0][0], "skipped")
+        self.processes.busy.assert_not_called()
+        # ~/.codex itself a link: also refused.
+        self.root.unlink()
+        moved = self.temp / "codex-real"
+        self.codex.rename(moved)
+        (moved / "sessions").symlink_to(real, target_is_directory=True)
+        self.codex.symlink_to(moved, target_is_directory=True)
+        self.events.unlink()
+        self.run_step(preview=False)
+        self.assertTrue(target.exists())
+        self.assertEqual(self.recorded()[0][0], "skipped")
+
+    def test_missing_root_examines_nothing(self):
+        self.root.rmdir()
+        self.run_step(preview=False)
+        self.assertEqual(self.recorded(), [])
+        self.processes.busy.assert_not_called()
+
+    def test_main_runs_the_step_only_when_asked(self):
+        with mock.patch.object(system_sweep, "ProcessSnapshot", return_value=self.processes), \
+             mock.patch.object(system_sweep, "npm_caches"), \
+             mock.patch.object(system_sweep, "go_cache"), \
+             mock.patch.object(system_sweep, "compiler_cache"), \
+             mock.patch.object(system_sweep, "scratch_areas"), \
+             mock.patch.object(system_sweep, "session_history") as step:
+            with mock.patch.object(sys, "argv", ["system_sweep.py", "--mode", "clean"]):
+                self.assertEqual(system_sweep.main(), 0)
+            step.assert_not_called()
+            self.assertNotIn("Session history", self.capture.getvalue())
+            with mock.patch.object(sys, "argv", ["system_sweep.py", "--mode", "check",
+                                                 "--codex-sessions-days", "30"]):
+                self.assertEqual(system_sweep.main(), 0)
+            step.assert_called_once_with(True, self.processes, 30)
+            self.assertIn("Session history", self.capture.getvalue())
+            for bad in ("3", "6", "abc", "7.5", "100000", "-30"):
+                with self.subTest(bad=bad), \
+                     mock.patch.object(sys, "argv", ["system_sweep.py", "--mode", "clean",
+                                                     "--codex-sessions-days", bad]), \
+                     contextlib.redirect_stderr(io.StringIO()), \
+                     self.assertRaises(SystemExit):
+                    system_sweep.main()
+            self.assertEqual(step.call_count, 1)
 
 
 if __name__ == "__main__":

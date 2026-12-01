@@ -445,7 +445,30 @@ def query_toolchains(manager, home, command):
         return None
 
 
-def tool_homes(home, projects):
+# Retention hints: one line under a large agent-history store saying how it
+# can be pruned. Only ~/.codex/sessions has a clean setting ([retention]).
+HINT_MIN = GIB
+
+
+def retention_hint(home, path, size, codex_days=None):
+    if size < HINT_MIN:
+        return None
+    if path == home / ".codex/sessions":
+        if codex_days:
+            return None
+        return ("Opt in to pruning old rollout files with [retention] "
+                "codex_sessions_days in clean's config file (off by default)")
+    if path == home / ".claude/projects":
+        return ("Claude Code prunes its own transcripts: set cleanupPeriodDays in "
+                "~/.claude/settings.json (clean does not prune this store)")
+    if path.parent == home / ".codex" and path.name.startswith("thread_history_"):
+        return "Report only: clean never modifies another application's SQLite database"
+    if path.parent == home / ".local/state":
+        return "Report only: clean has no retention setting for application state"
+    return None
+
+
+def tool_homes(home, projects, codex_days=None):
     now = time.time()
     elan = Path(os.environ.get("ELAN_HOME", home / ".elan"))
     rust = Path(os.environ.get("RUSTUP_HOME", home / ".rustup")) / "toolchains"
@@ -468,6 +491,9 @@ def tool_homes(home, projects):
             else:
                 suffix += " (no reference found in scanned Loom configs or active binary path" + (f"; {note})" if note else ")")
         print(f"  {human(size):>11}  {date_text(newest)}  {old30}/{old90}  {path}{suffix}")
+        hint = retention_hint(home, path, size, codex_days)
+        if hint:
+            print(f"    {hint}")
         if path == elan or path == rust:
             if path == elan:
                 cmd = "elan toolchain gc"
@@ -561,6 +587,10 @@ if __name__ == "__main__":
         floor = disk_floor()
     except ValueError as err:
         sys.exit(str(err))
+    args = sys.argv[1:]
+    codex_days = None
+    if args[:1] == ["--codex-sessions-days"]:
+        codex_days, args = args[1], args[2:]
     memory_report()
-    tool_homes(home, [Path(p) for p in sys.argv[1:]])
+    tool_homes(home, [Path(p) for p in args], codex_days)
     docker_report(home, floor)

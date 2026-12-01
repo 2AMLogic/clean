@@ -479,5 +479,62 @@ else
 fi
 chmod 755 "$F/locked"
 
+# 15. [retention] codex_sessions_days reaches system_sweep.py and the report as
+# an argument, never through the environment, and only from the config file.
+# A python3 shim records the arguments and skips both helpers.
+mkdir -p "$F/ret/bin" "$F/ret/home" "$F/ret/proj"
+cat > "$F/ret/bin/python3" <<EOF
+#!/bin/sh
+case "\$*" in
+    *system_sweep.py*) echo "\$*" > "$F/ret/sweep"; env > "$F/ret/env"; exit 0 ;;
+    *system_report.py*) echo "\$*" > "$F/ret/report"; exit 0 ;;
+esac
+exec /usr/bin/python3 "\$@"
+EOF
+printf '#!/bin/sh\ncase "$*" in *"/private/tmp/"*) exit 1;; esac\nexec /usr/bin/git "$@"\n' > "$F/ret/bin/git"
+chmod +x "$F/ret/bin/python3" "$F/ret/bin/git"
+ret_run() {  # ret_run [VAR=value ...] -- ARGS
+    rm -f "$F/ret/sweep" "$F/ret/report" "$F/ret/env"
+    local vars=()
+    while [ "$1" != -- ]; do vars+=("$1"); shift; done
+    shift
+    out=$(run "HOME=$F/ret/home" "PATH=$F/ret/bin:/usr/bin:/bin" ${vars[@]+"${vars[@]}"} -- "$@" 2>&1)
+    status=$?
+    sweep=$(cat "$F/ret/sweep" 2>/dev/null)
+    report=$(cat "$F/ret/report" 2>/dev/null)
+}
+ret_run -- --system-only --check
+check "no config: the sweep gets no retention argument" \
+    '[ "$status" = 0 ] && [ -n "$sweep" ] && [[ "$sweep" != *codex-sessions-days* && "$report" != *codex-sessions-days* ]]'
+ret_run RETENTION_CODEX_SESSIONS_DAYS=7 -- --system-only --check
+check "no config: an inherited RETENTION_CODEX_SESSIONS_DAYS does not reach the sweep" \
+    '[ "$status" = 0 ] && [[ "$sweep" != *codex-sessions-days* && "$report" != *codex-sessions-days* ]]'
+config ret30 "[retention]\ncodex_sessions_days = 30\n"
+config retother "[thresholds]\nlake_days = 3\n"
+ret_run "CLEAN_CONFIG=$F/retother.toml" RETENTION_CODEX_SESSIONS_DAYS=7 -- --system-only --check
+check "a file without [retention]: an inherited variable does not reach the sweep" \
+    '[ "$status" = 0 ] && [[ "$sweep" != *codex-sessions-days* ]]'
+ret_run "CLEAN_CONFIG=$F/ret30.toml" -- --system-only --check
+check "codex_sessions_days reaches the sweep and the report as an argument" \
+    '[ "$status" = 0 ] && [[ "$sweep" == *"--mode check --codex-sessions-days 30"* \
+        && "$report" == *"system_report.py --codex-sessions-days 30"* ]] \
+        && ! grep -q "=30$" "$F/ret/env"'
+ret_run "CLEAN_CONFIG=$F/ret30.toml" -- --project "$F/ret/proj" --check
+check "a scoped run skips session history and says so" \
+    '[ "$status" = 0 ] && [ -n "$sweep" ] && [[ "$sweep" != *codex-sessions-days* ]] \
+        && [[ "$out" == *"session history omitted from scoped runs"* ]]'
+for bad_value in 3 '"30"' 30.5 true; do
+    config retbad "[retention]\ncodex_sessions_days = $bad_value\n"
+    ret_run "CLEAN_CONFIG=$F/retbad.toml" -- --system-only
+    check "codex_sessions_days = $bad_value aborts with exit 2 before any cleanup" \
+        '[ "$status" = 2 ] && [ -z "$sweep" ] && [[ "$out" == *"retention.codex_sessions_days must be"* ]]'
+done
+out=$(run "HOME=$F/ret/home" -- --show-config 2>&1)
+check "--show-config shows retention off by default" \
+    '[[ "$out" == *"retention.codex_sessions_days = off  (default)"* ]]'
+out=$(run "HOME=$F/ret/home" "CLEAN_CONFIG=$F/ret30.toml" -- --show-config 2>&1)
+check "--show-config shows the file value" \
+    '[[ "$out" == *"retention.codex_sessions_days = 30  (file)"* ]]'
+
 if [ "$FAILS" -gt 0 ]; then echo "$FAILS failure(s)"; exit 1; fi
 echo "all config tests passed"

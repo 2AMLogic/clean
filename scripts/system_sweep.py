@@ -137,6 +137,204 @@ def compiler_cache(preview, aggressive, threshold):
     event("removed", root, "sccache objects", removed)
 
 
+# Session history: opt-in pruning of Codex rollout files ([retention]
+# codex_sessions_days). Only regular files with a rollout name in the dated
+# YYYY/MM/DD layout under ~/.codex/sessions are candidates. Every directory is
+# opened relative to its parent without following symlinks, so nothing is
+# reached through a link, and anything unexpected is kept.
+ROLLOUT = re.compile(r"rollout-[^/]+\.jsonl(?:\.gz|\.zst)?")
+# Never candidates, whatever the pattern above matches.
+PROTECTED_NAMES = {"auth.json", "config.toml", "history.jsonl", "session_index.jsonl"}
+DATED_LAYOUT = (re.compile(r"[0-9]{4}"), re.compile(r"0[1-9]|1[0-2]"),
+                re.compile(r"0[1-9]|[12][0-9]|3[01]"))
+RETENTION_MIN, RETENTION_MAX = 7, 99999
+
+
+def retention_days(value):
+    if not value.isascii() or not value.isdigit() or not RETENTION_MIN <= int(value) <= RETENTION_MAX:
+        raise argparse.ArgumentTypeError(
+            f"must be an integer from {RETENTION_MIN} to {RETENTION_MAX}")
+    return int(value)
+
+
+def open_dir(name, parent_fd=None):
+    """Open a directory without following a symlink in its last component."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    return os.open(name, flags, dir_fd=parent_fd)
+
+
+def session_files(fd, path, depth, device, found):
+    """Yield (dir_fd, path, name, lstat) for files in the dated layout. Other
+    entries are counted in `found` by reason and left alone."""
+    uid = os.getuid()
+    for entry in sorted(os.scandir(fd), key=lambda e: e.name):
+        try:
+            st = os.lstat(entry.name, dir_fd=fd)
+        except OSError:
+            found["vanished or unreadable during scan"] += 1
+            continue
+        child = os.path.join(path, entry.name)
+        if depth < 3:
+            if not (stat.S_ISDIR(st.st_mode) and DATED_LAYOUT[depth].fullmatch(entry.name)):
+                found["outside the YYYY/MM/DD layout"] += 1
+                continue
+            if st.st_uid != uid or st.st_dev != device:
+                found["other owner or filesystem"] += 1
+                continue
+            try:
+                child_fd = open_dir(entry.name, fd)
+            except OSError:
+                found["vanished or unreadable during scan"] += 1
+                continue
+            try:
+                if not os.path.samestat(st, os.fstat(child_fd)):
+                    found["replaced during scan"] += 1
+                    continue
+                yield from session_files(child_fd, child, depth + 1, device, found)
+            finally:
+                os.close(child_fd)
+        else:
+            yield fd, child, entry.name, st
+
+
+def session_history(preview, processes, days, home=None):
+    """Remove rollout files older than `days` that nothing has open."""
+    home = Path(home or Path.home())
+    root = home / ".codex" / "sessions"
+    uid = os.getuid()
+    if not os.path.lexists(root):
+        print(f"  {root}: not found")
+        return
+    # The root and its parent must be real directories owned by the user.
+    for path in (root.parent, root):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            event("skipped", root, f"{path} is a symlink or not a directory")
+            return
+        if st.st_uid != uid:
+            event("skipped", root, f"{path} has another owner")
+            return
+    # lsof reports physical paths; the root itself is not a link, so its
+    # physical path names the same directory.
+    real = Path(os.path.realpath(root))
+    home_fd = os.open(str(home), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        codex_fd = open_dir(".codex", home_fd)
+    finally:
+        os.close(home_fd)
+    try:
+        root_fd = open_dir("sessions", codex_fd)
+    finally:
+        os.close(codex_fd)
+    try:
+        root_st = os.fstat(root_fd)
+        if not os.path.samestat(root_st, os.stat(real)) or not os.path.samestat(root_st, os.lstat(root)):
+            event("skipped", root, "changed while being opened")
+            return
+        # One fresh snapshot of open files; without it nothing is removed.
+        processes.updated = 0
+        try:
+            processes.busy(real)
+        except OSError as exc:
+            event("kept", root, f"process snapshot unavailable: {exc}; nothing removed")
+            return
+        prune_sessions(root_fd, real, root_st.st_dev, preview, processes, days)
+    finally:
+        os.close(root_fd)
+
+
+def prune_sessions(root_fd, real, device, preview, processes, days):
+    from collections import Counter
+    import time
+    cutoff = time.time() - days * 86400
+    uid = os.getuid()
+    found = Counter()
+    kept = Counter()
+    kept_bytes = Counter()
+    removable = removable_bytes = 0
+    emptied = set()  # directories (relative to the root) this run removed files from
+    snapshot_error = ""
+    for fd, path, name, st in session_files(root_fd, str(real), 0, device, found):
+        size = st.st_blocks * 512
+        if (not stat.S_ISREG(st.st_mode) or not ROLLOUT.fullmatch(name)
+                or name in PROTECTED_NAMES or ".sqlite" in name):
+            found["not a rollout file"] += 1
+            continue
+        reason = ""
+        if st.st_uid != uid or st.st_dev != device:
+            reason = "other owner or filesystem"
+        elif st.st_mtime >= cutoff:
+            reason = "recent"
+        elif st.st_nlink > 1:
+            reason = "hard-linked elsewhere"
+        elif snapshot_error:
+            reason = "process snapshot unavailable"
+        else:
+            try:
+                if processes.busy(path):
+                    reason = "open"
+            except OSError as exc:
+                snapshot_error = str(exc)
+                reason = "process snapshot unavailable"
+        if not reason and not preview:
+            # Unlink only the file that was examined, unchanged.
+            try:
+                now = os.lstat(name, dir_fd=fd)
+                if not (os.path.samestat(st, now) and now.st_mtime_ns == st.st_mtime_ns
+                        and stat.S_ISREG(now.st_mode) and now.st_nlink == 1):
+                    reason = "changed during scan"
+                else:
+                    os.unlink(name, dir_fd=fd)
+                    emptied.add(os.path.relpath(os.path.dirname(path), str(real)))
+            except OSError as exc:
+                reason = f"removal failed: {exc.strerror or exc}"
+        if reason:
+            kept[reason] += 1
+            kept_bytes[reason] += size
+        else:
+            removable += 1
+            removable_bytes += size
+    if not preview:
+        remove_empty_dates(root_fd, emptied)
+    label = f"rollout files older than {days} days"
+    event("would_remove" if preview else "removed", real, f"{removable} {label}", removable_bytes)
+    for reason in sorted(kept):
+        detail = f"{reason}: {snapshot_error}" if reason == "process snapshot unavailable" else reason
+        event("kept", real, f"{kept[reason]} rollout files, {detail}", kept_bytes[reason])
+    for reason in sorted(found):
+        print(f"  Ignored {found[reason]} entries: {reason}")
+
+
+def remove_empty_dates(root_fd, emptied):
+    """rmdir day, month and year directories this run emptied; never the root."""
+    candidates = set()
+    for rel in emptied:
+        parts = rel.split(os.sep)
+        for depth in range(len(parts), 0, -1):
+            candidates.add(tuple(parts[:depth]))
+    for parts in sorted(candidates, key=len, reverse=True):
+        fds = [root_fd]
+        try:
+            for part in parts[:-1]:
+                fds.append(open_dir(part, fds[-1]))
+            os.rmdir(parts[-1], dir_fd=fds[-1])
+        except OSError:
+            pass  # Not empty, already gone or replaced: leave it.
+        finally:
+            for fd in fds[1:]:
+                os.close(fd)
+
+
+def session_history_step(preview, processes, days):
+    print(styled("Session history", "step"), flush=True)
+    try:
+        session_history(preview, processes, days)
+    except (OSError, ValueError) as exc:
+        event("failed", "Session history", str(exc))
+        return 1
+    return 0
+
+
 def remove_install_parts(path, parts, device):
     """Delete the removable parts of one version directory, then the xdg/ and
     version directories if that left them empty. Return the bytes freed; on a
@@ -211,6 +409,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["check", "clean"], required=True)
     parser.add_argument("--aggressive", action="store_true")
+    parser.add_argument("--codex-sessions-days", type=retention_days)
     parser.add_argument("--project", action="append", default=[], type=Path)
     parser.add_argument("--scoped", action="store_true")
     args = parser.parse_args()
@@ -240,6 +439,8 @@ def main():
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             event("failed", name, str(exc))
             failures += 1
+    if args.codex_sessions_days:
+        failures += session_history_step(preview, processes, args.codex_sessions_days)
     return int(bool(failures))
 
 
