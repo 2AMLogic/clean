@@ -439,6 +439,19 @@ sweep_env "CLEAN_CONFIG=$F/sweep.toml" CLEAN_NPX_AGE_DAYS=2 "CLEAN_SCRATCH_ROOTS
 check "environment beats [scratch]; an empty variable falls through to the file" \
     '[[ "$got" == *"CLEAN_NPX_AGE_DAYS=2"* && "$got" == *"CLEAN_SCRATCH_ROOTS=$F/tmp"$'"'"'\n'"'"'* \
         && "$got" == *"CLEAN_SCCACHE_MIN_MIB=15"* && "$got" == *"CLEAN_TMP_AGE_DAYS=11"* ]]'
+# Bash imports every environment variable as a shell variable, so a stray
+# lowercase scratch_roots must not seed the roots the loader accumulates.
+mkdir -p "$F/sweep/ws"
+sweep_env "CLEAN_PROJECT_DIR=$F/sweep/ws" scratch_roots=/etc
+check "no config: an inherited scratch_roots does not reach the sweep" \
+    '[ "$status" = 0 ] && [ -z "$got" ]'
+config noroots "[scratch]\ntmp_days = 3\n"
+sweep_env "CLEAN_CONFIG=$F/noroots.toml" scratch_roots=/etc
+check "a file without roots: an inherited scratch_roots does not reach the sweep" \
+    '[ "$status" = 0 ] && [ "$got" = "CLEAN_TMP_AGE_DAYS=3" ]'
+sweep_env "CLEAN_CONFIG=$F/sweep.toml" scratch_roots=/
+check "a file with roots: an inherited scratch_roots is not prepended" \
+    '[ "$status" = 0 ] && [ "$got" = "$want" ]'
 config badroot "[scratch]\nroots = [\"~\"]\n"
 sweep_env "CLEAN_CONFIG=$F/badroot.toml"
 check "a refused scratch root aborts before the sweep runs" \

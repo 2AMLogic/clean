@@ -297,6 +297,9 @@ if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
     cfg=$(python3 -I -B "$SCRIPT_DIR/scripts/config.py" load ${CONFIG_FLAG:+--config "$CONFIG_FLAG"}) || exit 2
     PROJECT_DIRS=()
     KEEP_PROJECTS=""
+    # Start empty: bash imports environment variables as shell variables, so
+    # an inherited scratch_roots would otherwise seed the list unvalidated.
+    scratch_roots=""
     while IFS=$'\t' read -r key source value; do
         case "$key" in
             "") ;;
