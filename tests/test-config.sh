@@ -53,7 +53,8 @@ normalize() {
 config() { printf '%b' "$2" > "$F/$1.toml"; }
 WS="CLEAN_PROJECT_DIR=$F/projects"
 
-# 6. Golden: no config, an empty config, and a tree without config.py.
+# 6. Golden: no config and an empty config. A tree without config.py cannot
+# validate CLEAN_PROJECT_DIR, so it refuses it; auto-detection still works.
 run "$WS" -- --projects-only --check --aggressive 2>&1 | normalize > "$F/text"
 run "$WS" -- --projects-only --check --aggressive --json 2>/dev/null | normalize > "$F/json"
 check "no config: text output matches golden" 'diff "$golden/check-projects-only.txt" "$F/text"'
@@ -70,12 +71,17 @@ rm -r "$F/home/.config"
 mkdir "$F/copy"
 cp -Rp "$root/cleanup.sh" "$root/scripts" "$F/copy/"
 rm "$F/copy/scripts/config.py"
-RUN_SCRIPT="$F/copy/cleanup.sh" run "$WS" -- --projects-only --check --aggressive 2>&1 \
-    | normalize > "$F/text"
-check "no config and no config.py: same text output" 'diff "$golden/check-projects-only.txt" "$F/text"'
-RUN_SCRIPT="$F/copy/cleanup.sh" run "$WS" -- --projects-only --check --aggressive --json 2>/dev/null \
-    | normalize > "$F/json"
-check "no config and no config.py: same --json output" 'diff "$golden/check-projects-only.json" "$F/json"'
+out=$(RUN_SCRIPT="$F/copy/cleanup.sh" run "$WS" -- --projects-only --check --aggressive 2>&1); status=$?
+check "no config.py: CLEAN_PROJECT_DIR cannot be validated and is refused" \
+    '[ "$status" = 2 ] && [[ "$out" != *"Would remove"* ]]'
+out=$(RUN_SCRIPT="$F/copy/cleanup.sh" run -- --project "$F/projects/example" --projects-only --check 2>&1); status=$?
+check "no config.py: --project cannot be validated and is refused" \
+    '[ "$status" = 2 ] && [[ "$out" != *"Would remove"* ]]'
+mkdir -p "$F/autohome/GitHub/auto"
+: > "$F/autohome/GitHub/auto/old.pyc"; touch -t 200001010000 "$F/autohome/GitHub/auto/old.pyc"
+out=$(RUN_SCRIPT="$F/copy/cleanup.sh" run "HOME=$F/autohome" -- --projects-only --check 2>&1); status=$?
+check "no config and no config.py: an auto-detected workspace is still scanned" \
+    '[ "$status" = 0 ] && [[ "$out" == *"[stray .pyc] $F/autohome/GitHub/auto/old.pyc"* ]]'
 check "fixture untouched" 'diff -r "$F/before" "$F/projects"'
 
 # 7. Several workspace dirs, including one with a space and a ~/ entry.
@@ -165,7 +171,83 @@ invalid home "[workspace]\ndirs = [\"~\"]\n" "your home directory"
 invalid home_ancestor "[workspace]\ndirs = [\"$F\"]\n" "an ancestor of your home directory"
 invalid volumes "[workspace]\ndirs = [\"/Volumes\"]\n" "/Volumes"
 invalid checkout "[workspace]\ndirs = [\"$root\"]\n" "clean's own checkout"
+# CLEAN_PROJECT_DIR, --project and CLEAN_PROJECTS are held to the deny set too,
+# with or without a config file, and abort before any cleanup. Every path here
+# is inside the fixture: if a check regressed, the run would scan what it was
+# given, so "/" and other real directories are left to tests/test-config.py.
+refused() {  # refused NAME EXPECTED [VAR=value ...] -- ARGS
+    local name=$1 want=$2 status mode
+    shift 2
+    for mode in --check ""; do
+        rm -rf "$F/tmp" "$F/home/.clean"
+        mkdir -p "$F/tmp"
+        out=$(run "$@" --projects-only $mode 2>&1)
+        status=$?
+        if [ "$status" = 2 ] && [[ "$out" == *"clean: "*"$want"* ]] \
+            && [[ "$out" != *"Would remove"* && "$out" != *"Removing"* ]] \
+            && [ -z "$(ls -A "$F/tmp")" ] && [ -f "$F/home/Library/app/old.pyc" ] \
+            && [ -f "$F/home/code/tilde/old.pyc" ]; then
+            ok "refused: $name (${mode:-clean})"
+        else
+            bad "refused: $name (${mode:-clean}) (exit $status) $out"
+        fi
+    done
+}
+mkdir -p "$F/home/Library/app" "$F/home/Documents/code/proj"
+: > "$F/home/Library/app/old.pyc"; touch -t 200001010000 "$F/home/Library/app/old.pyc"
 ln -s "$F/home" "$F/homelink"
+refused "CLEAN_PROJECT_DIR is the home directory" "CLEAN_PROJECT_DIR '$F/home' is your home directory" \
+    "CLEAN_PROJECT_DIR=$F/home" --
+refused "CLEAN_PROJECT_DIR is a symlink to the home directory" "is your home directory" \
+    "CLEAN_PROJECT_DIR=$F/homelink" --
+refused "CLEAN_PROJECT_DIR is an ancestor of the home directory" "an ancestor of your home directory" \
+    "CLEAN_PROJECT_DIR=$F" --
+refused "CLEAN_PROJECT_DIR is ~/Library" "is $F/home/Library" "CLEAN_PROJECT_DIR=$F/home/Library" --
+refused "CLEAN_PROJECT_DIR does not exist" "CLEAN_PROJECT_DIR '$F/nope' does not exist" \
+    "CLEAN_PROJECT_DIR=$F/nope" --
+refused "CLEAN_PROJECT_DIR is checked when a config file is present" "is your home directory" \
+    "CLEAN_PROJECT_DIR=$F/home" "CLEAN_CONFIG=$F/empty.toml" --
+refused "--project ~/Library" "project '$F/home/Library' is $F/home/Library" -- --project "$F/home/Library"
+refused "--project is the home directory" "is your home directory" -- --project "$F/home"
+refused "--project is a symlink to the home directory" "is your home directory" -- --project "$F/homelink"
+refused "--project is an ancestor of the home directory" "an ancestor of your home directory" \
+    -- --project "$F"
+refused "one bad --project among good ones" "is your home directory" \
+    -- --project "$F/projects/example" --project "$F/home"
+refused "CLEAN_PROJECTS names the home directory" "is your home directory" \
+    "CLEAN_PROJECTS=$F/projects/example:$F/home" --
+refused "CLEAN_PROJECTS names ~/Library" "is $F/home/Library" "CLEAN_PROJECTS=$F/home/Library" --
+upper=$(printf '%s' "$F" | tr '[:lower:]' '[:upper:]')
+if [ -d "$upper/HOME" ] && [ "$upper/HOME" -ef "$F/home" ]; then
+    refused "CLEAN_PROJECT_DIR is a case variant of the home directory" "is your home directory" \
+        "CLEAN_PROJECT_DIR=$upper/HOME" --
+    refused "--project is a case variant of ~/Library" "is $F/home/Library" -- --project "$F/home/LIBRARY"
+    refused "CLEAN_PROJECTS is a case variant of the home directory" "is your home directory" \
+        "CLEAN_PROJECTS=$upper/HOME" --
+    out=$(run "CLEAN_PROJECT_DIR=$F/WITH SPACE" -- --projects-only --check 2>&1)
+    check "a case variant of CLEAN_PROJECT_DIR is scanned under its canonical path" \
+        '[[ "$out" == *"$F/with space/spaced/old.pyc"* && "$out" != *"WITH SPACE"* ]]'
+else
+    echo "skip  case-variant checks of the environment and flags: $F is on a case-sensitive filesystem"
+fi
+if [ -d /System/Volumes/Data ] && [ "/System/Volumes/Data$F" -ef "$F" ]; then
+    refused "CLEAN_PROJECT_DIR is a data-volume spelling of the home directory" "is your home directory" \
+        "CLEAN_PROJECT_DIR=/System/Volumes/Data$F/home" --
+    refused "--project is a data-volume spelling of ~/Library" "is $F/home/Library" \
+        -- --project "/System/Volumes/Data$F/home/Library"
+else
+    echo "skip  data-volume checks of the environment and flags: no firmlinked data volume"
+fi
+out=$(run -- --project "$F/home/Documents/code/proj" --project "$F/projects/example" --projects-only --check 2>&1); status=$?
+check "--project accepts projects, including one inside ~/Documents" \
+    '[ "$status" = 0 ] && [[ "$out" == *"$pyc"* && "$out" == *"(2 workspaces)"* ]]'
+out=$(run "CLEAN_PROJECT_DIR=$F/nope" "CLEAN_PROJECTS=$F/projects/example" -- --projects-only --check 2>&1); status=$?
+check "an unused CLEAN_PROJECT_DIR is not validated when CLEAN_PROJECTS selects the projects" \
+    '[ "$status" = 0 ] && [[ "$out" == *"$pyc"* ]]'
+out=$(run "CLEAN_PROJECT_DIR=$F/nope" -- --project "$F/projects/example" --projects-only --check 2>&1); status=$?
+check "an unused CLEAN_PROJECT_DIR is not validated when --project selects the projects" \
+    '[ "$status" = 0 ] && [[ "$out" == *"$pyc"* ]]'
+rm -rf "$F/home/Library" "$F/home/Documents"
 invalid home_symlink "[workspace]\ndirs = [\"$F/homelink\"]\n" "your home directory"
 invalid home_dot "[workspace]\ndirs = [\"$F/home/./code/..\"]\n" "your home directory"
 upper=$(printf '%s' "$F" | tr '[:lower:]' '[:upper:]')

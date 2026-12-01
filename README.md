@@ -155,10 +155,23 @@ Auto-detection uses only the first of the last four that exists. Override with:
 CLEAN_PROJECT_DIR=~/code clean
 ```
 
+`CLEAN_PROJECT_DIR` must pass the same checks as a `workspace.dirs` entry (see
+[Validation](#config-file)): it cannot be `/`, your home directory or one of
+its ancestors, `~/Library`, `~/Documents` and similar folders, a system
+directory or a volume root, under any spelling. Otherwise the run stops with
+exit status 2 before anything is cleaned. This applies whether or not a config
+file exists.
+
 ## Scheduled fleet runs
 
 Select exact workspaces with repeatable `--project DIR` flags or a colon-separated
-`CLEAN_PROJECTS` list. Both forms can be combined. Select a single phase with
+`CLEAN_PROJECTS` list. Both forms can be combined. A directory named this way
+is one project, so it may be anywhere except `/`, your home directory or one of
+its ancestors, and `~/Library`, `~/Documents`, `~/Desktop`, `~/Downloads`,
+`~/Pictures`, `~/Movies`, `~/Music`, `~/.ssh` and `~/.gnupg` themselves. These
+are compared as directories, not as text, so a symlink or a different case is
+caught too, and the run stops with exit status 2 before anything is cleaned.
+Select a single phase with
 `--projects-only`, `--worktrees-only` or `--system-only`. The default runs all
 three phases. The system phase operates on host caches. Global tmux sessions
 are skipped in scoped or unattended runs. When GitHub authentication or the
