@@ -328,16 +328,16 @@ def plan_versioned_installs(home, projects, aggressive, busy=None, now=None):
                         for child in children)
             continue
         resolved = root.resolve()
-        # A referenced version-shaped symlink (tool-1.2 -> tool-1.2.5) protects
-        # its target in this root; it counts as a reference to the target only
-        # when both name the same tool.
-        aliases = {}
+        # A referenced version-shaped symlink (tool-1.2 -> tool-1.2.5) keeps
+        # its target in this root. That is its only effect: it never counts as
+        # a referenced version, so it cannot make another version removable.
+        aliases = defaultdict(list)
         for child in children:
             if child.is_symlink() and install_name(child.name) and \
                     runtime_referenced(resolved / child.name, configs):
                 target = Path(os.path.realpath(child))
                 if target.parent == resolved:
-                    aliases.setdefault(target.name, child.name)
+                    aliases[target.name].append(child.name)
         tools = defaultdict(list)
         for child in children:
             try:
@@ -354,10 +354,8 @@ def plan_versioned_installs(home, projects, aggressive, busy=None, now=None):
                 reason = "mounted filesystem"
             elif not parsed:
                 reason = "name is not <tool>-<version>"
-            elif child.name in aliases and install_name(aliases[child.name])[0] != parsed[0]:
-                reason = f"referenced through {aliases[child.name]}"
             else:
-                referenced = runtime_referenced(resolved / child.name, configs) or child.name in aliases
+                referenced = runtime_referenced(resolved / child.name, configs)
                 tools[parsed[0]].append((child, identity, parsed[1], referenced))
                 continue
             plan.append((child, identity, "kept", reason, 0))
@@ -368,6 +366,8 @@ def plan_versioned_installs(home, projects, aggressive, busy=None, now=None):
                 orders = [version_order(version, ref) for ref in current]
                 if referenced:
                     reason = "referenced version"
+                elif child.name in aliases:
+                    reason = f"referenced through {', '.join(aliases[child.name])}"
                 elif not current:
                     reason = f"no referenced version of {tool} found"
                 elif None in orders:
@@ -463,7 +463,10 @@ def tool_homes(home, projects):
         suffix = " (partial scan)" if incomplete else ""
         if path in runtimes and not runtime_referenced(path.parent, configs):
             note = notes.get(path.parent.name) if path.parent.parent == home / ".loom/opt" else None
-            suffix += " (no reference found in scanned Loom configs or active binary path" + (f"; {note})" if note else ")")
+            if note and note.startswith("system sweep keeps it: referenced through "):
+                suffix += f" ({note})"
+            else:
+                suffix += " (no reference found in scanned Loom configs or active binary path" + (f"; {note})" if note else ")")
         print(f"  {human(size):>11}  {date_text(newest)}  {old30}/{old90}  {path}{suffix}")
         if path == elan or path == rust:
             if path == elan:

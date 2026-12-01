@@ -499,7 +499,8 @@ version only when all of these hold:
   `<tool>_version` setting, a `LOOM_*_BIN` / `LOOM_*_VERSION` variable, or the
   tool's binary on `PATH`), and another version of the same tool is. When no
   version of a tool is referenced, all of them are kept. A referenced symlink
-  such as `tool-1.2 -> tool-1.2.5` protects its target.
+  in the same directory, such as `tool-1.2 -> tool-1.2.5`, only keeps its
+  target; it does not count as a referenced version.
 - Its version is lower than every referenced version, comparing each
   numeric component (`1.10` is higher than `1.9`). A higher version may be a
   staged upgrade and is kept, as is any version whose order is unclear.
