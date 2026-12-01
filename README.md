@@ -146,7 +146,7 @@ Override thresholds through the environment. Use positive integers from 1 to 999
 
 To keep a project's artifacts that detection misses, set
 `CLEAN_KEEP_PROJECTS=name1:name2` (top-level names under the project
-directory). Each run lists the runtime projects it found and why, under
+directory; matched without regard to case). Each run lists the runtime projects it found and why, under
 "Runtime projects".
 
 Tests: `/bin/bash tests/test-runtime-projects.sh` (hermetic: throwaway `HOME` and
@@ -197,8 +197,14 @@ tmp_clone_hours = 1
   anything is cleaned, naming the file and key. A key that only a newer version
   of `clean` knows is an error too, never silently ignored. `workspace.dirs`
   entries must be absolute or start with `~/`, must exist, and must not be `/`,
-  your home directory or one of its ancestors, a volume root, a system
-  directory, `~/Library`, `~/Documents` and similar folders, or this checkout.
+  your home directory or one of its ancestors, a volume root or mount point, a
+  system directory (including `/System/Volumes/Data`, `/Users`, `/Users/Shared`
+  and the per-user temporary folders under `/private/var/folders`), `~/Library`,
+  `~/Documents` and similar folders, or inside this checkout. These checks
+  compare the directories themselves, not their spelling, so a different case,
+  a symlink or a `/System/Volumes/Data/...` path is caught too; a path that
+  cannot be examined is refused. Each directory is scanned under its canonical
+  name, once.
   Paths are taken literally: `$VAR` and `~user` are not expanded.
 - **TOML reader**: Python 3.11's `tomllib`, else `tomli`, else the copy inside
   pip that ships with the macOS developer tools' Python 3.9. If a config file

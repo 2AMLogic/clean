@@ -14,6 +14,7 @@ import difflib
 import os
 import re
 import sys
+import unicodedata
 
 # Keys this version understands. A key unknown here is an error even if a
 # newer clean would accept it: an old clean must never ignore a setting.
@@ -150,32 +151,117 @@ def home_dir(environ):
     return environ.get("HOME") or os.path.expanduser("~")
 
 
-def inside(path, root):
-    return path == root or path.startswith(root.rstrip("/") + "/")
+# Workspace roots that must never be scanned, and their ancestors. Every
+# decision below compares file identity (device and inode), never path text:
+# macOS volumes are case-insensitive by default and the data volume is also
+# reachable through /System/Volumes/Data, so one directory has many spellings.
+SYSTEM_DENIED = ("/Users", "/Users/Shared", "/Volumes", "/System", "/System/Volumes/Data",
+                 "/Library", "/Applications", "/usr", "/bin", "/sbin", "/etc", "/var", "/opt",
+                 "/private", "/private/var", "/private/var/folders", "/private/etc", "/tmp",
+                 "/private/tmp")
+HOME_DENIED = ("Library", "Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music",
+               ".ssh", ".gnupg")
+MAX_DEPTH = 4096
 
 
-def dangerous(real, home):
-    """Why a workspace root would expose a tree that must never be scanned."""
-    denied = {"/", home, "/Volumes", "/System", "/Library", "/Applications", "/usr", "/bin",
-              "/sbin", "/etc", "/var", "/opt", "/private", "/private/var", "/private/etc",
-              "/tmp", "/private/tmp", os.path.join(home, "Library")}
-    denied.update(os.path.join(home, name) for name in (
-        "Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", ".ssh", ".gnupg"))
-    denied = {os.path.realpath(p) for p in denied} | denied
-    for root in sorted(denied):
-        if inside(root, real):
-            if real == "/":
-                return "the filesystem root"
-            label = "your home directory" if root == home else root
-            return label if root == real else f"an ancestor of {label}"
-    parent = os.path.dirname(real)
-    if parent in ("/Volumes", "/mnt", "/media"):
-        return "a volume root"
-    if parent in {os.path.join(home, "Library"), os.path.realpath(os.path.join(home, "Library"))}:
-        return "a folder of ~/Library"
-    if inside(real, CHECKOUT):
-        return "clean's own checkout"
+def deny_rules(home, checkout=CHECKOUT):
+    """The workspace deny set for this home. Tests substitute fixture paths.
+
+    denied: (path, label) - the candidate must not be the path or an ancestor.
+    below: (path, min, max, label) - the candidate must not lie min to max
+    levels below the path (max None: any depth). Paths that do not exist are
+    skipped; every other failure to examine one rejects the candidate."""
+    denied = [("/", "the filesystem root"), (home, "your home directory")]
+    denied += [(p, p) for p in SYSTEM_DENIED]
+    denied += [(os.path.join(home, name), os.path.join(home, name)) for name in HOME_DENIED]
+    below = [(p, 1, 1, "a volume root") for p in ("/Volumes", "/mnt", "/media")]
+    below += [(os.path.join(home, "Library"), 1, 1, "a folder of ~/Library"),
+              ("/private/var/folders", 0, 3, "a per-user temporary or cache folder"),
+              (checkout, 0, None, "clean's own checkout")]
+    return {"denied": denied, "below": below, "mounts": True}
+
+
+def lineage(path):
+    """os.stat of path and of each physical parent up to the root. Raises OSError.
+
+    Parents come from the symlink-free path, so each is the directory that
+    ".." would reach; only their identities are compared, never their text.
+    Nothing below path is looked up, so a protected folder such as
+    ~/Documents is never entered (which could raise a privacy prompt)."""
+    chain = [os.stat(path)]
+    path = os.path.realpath(path)
+    for _ in range(MAX_DEPTH):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return chain
+        path = parent
+        chain.append(os.stat(path))
+    raise OSError(0, "too many parent directories", path)
+
+
+def reference(path):
+    """lineage() of a deny-set path, or None when it does not exist."""
+    try:
+        return lineage(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def dangerous(path, home, rules=None):
+    """Why a workspace root would expose a tree that must never be scanned.
+
+    Returns None only when every check could be made and none matched."""
+    rules = rules or deny_rules(home)
+    try:
+        chain = lineage(path)
+    except OSError as err:
+        return f"a directory that cannot be examined ({err.strerror or err})"
+    me = chain[0]
+    denied = []
+    for root, label in rules["denied"]:
+        try:
+            ref = reference(root)
+        except OSError as err:
+            return f"not verifiably safe: {root} cannot be examined ({err.strerror or err})"
+        if ref is not None:
+            denied.append((ref, label))
+    for ref, label in denied:
+        if os.path.samestat(ref[0], me):
+            return label
+    for ref, label in denied:
+        if any(os.path.samestat(st, me) for st in ref[1:]):
+            return f"an ancestor of {label}"
+    for root, low, high, label in rules["below"]:
+        try:
+            ref = reference(root)
+        except OSError as err:
+            return f"not verifiably safe: {root} cannot be examined ({err.strerror or err})"
+        if ref is None:
+            continue
+        levels = chain[low:] if high is None else chain[low:high + 1]
+        if any(os.path.samestat(st, ref[0]) for st in levels):
+            return label
+    if rules["mounts"] and len(chain) > 1 and chain[0].st_dev != chain[1].st_dev:
+        return "a volume root (a mount point)"
     return None
+
+
+def physical(path):
+    """The canonical path of a directory: symlinks, case and firmlinks resolved.
+
+    macOS F_GETPATH returns the name the filesystem stores, so the path the
+    loader emits is exactly the directory it validated. Elsewhere, realpath."""
+    try:
+        import fcntl
+        getpath = fcntl.F_GETPATH
+    except (ImportError, AttributeError):
+        return os.path.realpath(path)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        buf = fcntl.fcntl(fd, getpath, bytes(1024))
+    finally:
+        os.close(fd)
+    return os.fsdecode(buf.split(b"\0", 1)[0])
 
 
 def workspace_dirs(path, value, environ):
@@ -183,7 +269,8 @@ def workspace_dirs(path, value, environ):
     string_list(path, name, value)
     if not value:
         fail(path, f"{name} must not be empty (remove the key to auto-detect)")
-    home = os.path.realpath(home_dir(environ))
+    home = home_dir(environ)
+    rules = deny_rules(home)
     result, seen = [], set()
     for entry in value:
         if entry == "~" or entry.startswith("~/"):
@@ -201,14 +288,27 @@ def workspace_dirs(path, value, environ):
             fail(path, f"{name} entry {entry!r} is not a directory")
         if not os.access(expanded, os.R_OK | os.X_OK):
             fail(path, f"{name} entry {entry!r} is not readable")
-        real = os.path.realpath(expanded)
-        why = dangerous(real, home)
+        try:
+            real = physical(expanded)
+            st = os.stat(expanded)
+            same = os.path.samestat(os.stat(real), st)
+        except OSError as err:
+            fail(path, f"{name} entry {entry!r} cannot be examined "
+                       f"({err.strerror or err}); refusing to treat its children as projects")
+        if not same or not os.path.isabs(real):
+            fail(path, f"{name} entry {entry!r} has no stable canonical path; refusing to "
+                       "treat its children as projects")
+        if CONTROL.search(real):
+            fail(path, f"{name} entry {entry!r} resolves to {real!r}, which contains a "
+                       "control character")
+        why = dangerous(real, home, rules)
         if why:
             fail(path, f"{name} entry {entry!r} is {why}; refusing to treat its "
                        "children as projects")
-        if real not in seen:
-            seen.add(real)
-            result.append(expanded)
+        # Emit the canonical path that was validated, once per directory.
+        if (st.st_dev, st.st_ino) not in seen:
+            seen.add((st.st_dev, st.st_ino))
+            result.append(real)
     return result
 
 
@@ -286,7 +386,11 @@ def load_lines(settings):
     source, dirs, _ = settings["workspace.dirs"]
     lines += [f"WORKSPACE_DIR\t{source}\t{d}" for d in dirs]
     source, names, _ = settings["workspace.keep_projects"]
-    lines += [f"KEEP_PROJECT\t{source}\t{n}" for n in names]
+    # APFS ignores Unicode normalization, so a name typed in NFC must also
+    # keep a folder stored in NFD (and the reverse). cleanup.sh ignores case.
+    forms = [v for n in names for v in (n, unicodedata.normalize("NFC", n),
+                                         unicodedata.normalize("NFD", n))]
+    lines += [f"KEEP_PROJECT\t{source}\t{n}" for n in dict.fromkeys(forms)]
     for key, _, _, out in THRESHOLDS:
         source, value, _ = settings["thresholds." + key]
         lines.append(f"{out}\t{source}\t{value}")

@@ -804,12 +804,18 @@ PYLINKS
             fi
         done
     done
-    # Explicit keeps: CLEAN_KEEP_PROJECTS=name1:name2 or workspace.keep_projects
+    # Explicit keeps: CLEAN_KEEP_PROJECTS=name1:name2 or workspace.keep_projects.
+    # Names match regardless of case, as macOS volumes do by default; a keep
+    # that matches too much only protects more.
+    local nocase=false
+    ! shopt -q nocasematch || nocase=true
+    shopt -s nocasematch
     for proj in "${PROJECTS[@]}"; do
         case ":${KEEP_PROJECTS-${CLEAN_KEEP_PROJECTS:-}}:" in
             *":${proj##*/}:"*) candidates+="${KEEP_REASON:-CLEAN_KEEP_PROJECTS}"$'\t'"$proj"$'\n' ;;
         esac
     done
+    [ "$nocase" = true ] || shopt -u nocasematch
     local why path
     while IFS=$'\t' read -r why path; do
         [ -n "$path" ] || continue

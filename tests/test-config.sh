@@ -167,6 +167,39 @@ invalid volumes "[workspace]\ndirs = [\"/Volumes\"]\n" "/Volumes"
 invalid checkout "[workspace]\ndirs = [\"$root\"]\n" "clean's own checkout"
 ln -s "$F/home" "$F/homelink"
 invalid home_symlink "[workspace]\ndirs = [\"$F/homelink\"]\n" "your home directory"
+invalid home_dot "[workspace]\ndirs = [\"$F/home/./code/..\"]\n" "your home directory"
+upper=$(printf '%s' "$F" | tr '[:lower:]' '[:upper:]')
+if [ -d "$upper/HOME" ] && [ "$upper/HOME" -ef "$F/home" ]; then
+    invalid home_upper "[workspace]\ndirs = [\"$upper/HOME\"]\n" "your home directory"
+    invalid home_upper_slash "[workspace]\ndirs = [\"$F/HOME/\"]\n" "your home directory"
+    invalid home_ancestor_upper "[workspace]\ndirs = [\"$upper\"]\n" "an ancestor of your home directory"
+    mkdir -p "$F/home/Library"
+    invalid home_library_lower "[workspace]\ndirs = [\"$F/home/library\"]\n" "Library"
+    rm -rf "$F/home/Library"
+    # A case variant of a workspace is scanned under its canonical name.
+    config upper_ws "[workspace]\ndirs = [\"$F/WITH SPACE\", \"$F/with space/\"]\n"
+    out=$(run "CLEAN_CONFIG=$F/upper_ws.toml" -- --projects-only --check 2>&1)
+    check "case variant of a workspace is scanned under its canonical path" \
+        '[[ "$out" == *"$F/with space/spaced/old.pyc"* && "$out" != *"WITH SPACE"* && "$out" == *"(1 workspaces)"* ]]'
+    config keep_case "[workspace]\nkeep_projects = [\"EXAMPLE\"]\n"
+    out=$(run "$WS" "CLEAN_CONFIG=$F/keep_case.toml" -- --projects-only --check 2>&1)
+    check "workspace.keep_projects matches project names without regard to case" \
+        '[[ "$out" == *"$F/projects/example"*"workspace.keep_projects"* ]]'
+else
+    echo "skip  case-variant checks: $F is on a case-sensitive filesystem"
+fi
+if [ -d /USR ] && [ /USR -ef /usr ]; then
+    invalid usr_upper "[workspace]\ndirs = [\"/USR\"]\n" "/usr"
+    invalid volumes_lower "[workspace]\ndirs = [\"/volumes\"]\n" "/Volumes"
+else
+    echo "skip  system case-variant checks: the root filesystem is case-sensitive"
+fi
+if [ -d /System/Volumes/Data ] && [ "/System/Volumes/Data$F" -ef "$F" ]; then
+    invalid data_volume "[workspace]\ndirs = [\"/System/Volumes/Data\"]\n" "/System/Volumes/Data"
+    invalid data_volume_home "[workspace]\ndirs = [\"/System/Volumes/Data$F/home\"]\n" "your home directory"
+else
+    echo "skip  data-volume checks: no firmlinked data volume"
+fi
 
 out=$(run "$WS" "CLEAN_CONFIG=$F/missing.toml" -- --projects-only --check 2>&1); status=$?
 check "missing CLEAN_CONFIG file is an error" \

@@ -119,21 +119,177 @@ class ConfigTests(unittest.TestCase):
         self.fails('[workspace]\ndirs = ["/"]\n', "filesystem root",
                    env={"CLEAN_PROJECT_DIR": str(self.ws)})
 
+    def case_insensitive(self, path):
+        """True when an upper-case spelling of path names the same directory."""
+        variant = Path(str(path).upper())
+        return variant != Path(path) and variant.exists() and os.path.samefile(variant, path)
+
     def test_deny_set(self):
+        """The real deny set, on the paths that exist on this host."""
         home = str(self.home)
-        for path in ("/", "/Users" if home.startswith("/Users/") else "/private", home,
-                     "/Volumes", "/Volumes/External", "/mnt/disk", "/media/usb",
-                     "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/etc",
-                     "/var", "/opt", "/private", "/private/var", "/private/etc", "/private/tmp",
-                     home + "/Library", home + "/Library/Caches", home + "/Documents",
-                     home + "/Desktop", home + "/Downloads", home + "/Pictures",
-                     home + "/Movies", home + "/Music", home + "/.ssh", home + "/.gnupg"):
+        for name in ("Library", "Library/Caches", "Documents", "Desktop", "Downloads",
+                     "Pictures", "Movies", "Music", ".ssh", ".gnupg", "code",
+                     "Documents/code"):
+            (self.home / name).mkdir(parents=True, exist_ok=True)
+        denied = ["/", home, home + "/", home + "/.", home + "/code/..", str(self.temp),
+                  home + "/Library", home + "/Library/Caches", home + "/Documents",
+                  home + "/Desktop", home + "/Downloads", home + "/Pictures",
+                  home + "/Movies", home + "/Music", home + "/.ssh", home + "/.gnupg"]
+        denied += [p for p in (
+            "/Users", "/Users/Shared", "/Volumes", "/System", "/System/Volumes/Data",
+            "/Library", "/Applications", "/usr", "/bin", "/sbin", "/etc", "/var", "/opt",
+            "/private", "/private/var", "/private/var/folders", "/private/etc", "/tmp",
+            "/private/tmp", "/var/folders") if os.path.isdir(p)]
+        if os.path.isdir("/Volumes"):
+            denied += [os.path.join("/Volumes", n) for n in os.listdir("/Volumes")
+                       if os.path.isdir(os.path.join("/Volumes", n))]
+        for path in denied:
             with self.subTest(path=path):
                 self.assertIsNotNone(config.dangerous(path, home))
-        for path in (home + "/code", home + "/Documents/code", "/Volumes/External/code",
-                     "/private/var/folders/x", "/opt/homebrew/src"):
+        for path in (home + "/code", home + "/Documents/code", str(self.ws),
+                     os.path.dirname(config.CHECKOUT)):
             with self.subTest(path=path):
                 self.assertIsNone(config.dangerous(path, home))
+
+    def test_per_user_temp_roots_are_denied(self):
+        temp = os.path.realpath(tempfile.gettempdir())
+        if not temp.startswith("/private/var/folders/"):
+            self.skipTest(f"TMPDIR {temp} is not under /private/var/folders")
+        parts = temp[len("/private/var/folders/"):].split("/")
+        for depth in range(1, min(len(parts), 3) + 1):
+            path = "/private/var/folders/" + "/".join(parts[:depth])
+            with self.subTest(path=path):
+                self.assertIsNotNone(config.dangerous(path, str(self.home)))
+
+    def fixture_rules(self):
+        """A deny set made of fixture dirs, so identity checks need no system paths."""
+        root = self.temp / "sys"
+        for name in ("Volumes/External/code", "Library", "data/Users", "checkout/scripts",
+                     "folders/a/b/T/fixture", "locked/inner"):
+            (root / name).mkdir(parents=True)
+        # The fixture "home" is also reachable through a firmlink-like alias.
+        (root / "data" / "Users" / "home").symlink_to(self.home)
+        rules = config.deny_rules(str(self.home), checkout=str(root / "checkout"))
+        rules["denied"] = [(str(root), "the fixture root"), (str(self.home), "your home directory"),
+                           (str(root / "Library"), str(root / "Library")),
+                           (str(root / "Volumes"), str(root / "Volumes")),
+                           (str(root / "data"), str(root / "data"))]
+        rules["below"] = [(str(root / "Volumes"), 1, 1, "a volume root"),
+                          (str(root / "folders"), 0, 3, "a per-user temporary folder"),
+                          (str(root / "checkout"), 0, None, "clean's own checkout")]
+        return root, rules
+
+    def test_identity_rules_with_fixture_deny_set(self):
+        root, rules = self.fixture_rules()
+        home = str(self.home)
+        def why(path):
+            return config.dangerous(str(path), home, rules)
+        self.assertEqual(why(root / "Library"), str(root / "Library"))
+        self.assertEqual(why(root / "Library/."), str(root / "Library"))
+        self.assertEqual(why(root / "Library/../Library"), str(root / "Library"))
+        self.assertEqual(why(root / "data/Users/home"), "your home directory")
+        self.assertEqual(why(root / "data/Users/home/."), "your home directory")
+        self.assertEqual(why(root / "Volumes/External"), "a volume root")
+        self.assertIsNone(why(root / "Volumes/External/code"))
+        for depth in ("folders", "folders/a", "folders/a/b", "folders/a/b/T"):
+            self.assertEqual(why(root / depth), "a per-user temporary folder", depth)
+        self.assertIsNone(why(root / "folders/a/b/T/fixture"))
+        self.assertEqual(why(root / "checkout"), "clean's own checkout")
+        self.assertEqual(why(root / "checkout/scripts"), "clean's own checkout")
+        link = self.temp / "to-checkout"
+        link.symlink_to(root / "checkout" / "scripts")
+        self.assertEqual(why(link), "clean's own checkout")
+        # A dir that contains the checkout is a legitimate workspace.
+        rules = config.deny_rules(home, checkout=str(self.ws / "proj"))
+        self.assertIsNone(config.dangerous(str(self.ws), home, rules))
+        self.assertEqual(config.dangerous(str(self.ws / "proj"), home, rules),
+                         "clean's own checkout")
+
+    def test_identity_rules_case_variants(self):
+        root, rules = self.fixture_rules()
+        if not self.case_insensitive(root):
+            self.skipTest(f"{self.temp} is on a case-sensitive filesystem; "
+                          "case variants cannot be simulated")
+        home = str(self.home)
+        def why(path):
+            return config.dangerous(path, home, rules)
+        self.assertEqual(why(str(root / "LIBRARY")), str(root / "Library"))
+        self.assertEqual(why(str(root / "volumes")), str(root / "Volumes"))
+        self.assertEqual(why(str(root / "VOLUMES" / "external")), "a volume root")
+        self.assertEqual(why(home.upper()), "your home directory")
+        self.assertEqual(why(str(root / "CHECKOUT" / "Scripts")), "clean's own checkout")
+        self.assertEqual(why(str(root / "FOLDERS" / "A")), "a per-user temporary folder")
+
+    def test_unexaminable_denied_path_fails_safe(self):
+        root, rules = self.fixture_rules()
+        locked = root / "locked"
+        rules["denied"].append((str(locked / "inner"), str(locked / "inner")))
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        if os.access(locked, os.X_OK):
+            self.skipTest("running as root; permissions are not enforced")
+        why = config.dangerous(str(self.ws), str(self.home), rules)
+        self.assertIsNotNone(why)
+        self.assertIn(str(locked / "inner"), why)
+        self.assertIsNotNone(config.dangerous(str(self.temp / "missing"), str(self.home)))
+
+    def test_case_variant_of_home_is_rejected(self):
+        if not self.case_insensitive(self.home):
+            self.skipTest(f"{self.temp} is on a case-sensitive filesystem; "
+                          "a case variant of HOME cannot be simulated")
+        self.fails(f'[workspace]\ndirs = ["{str(self.home).upper()}"]\n', "your home directory")
+        self.fails(f'[workspace]\ndirs = ["{self.temp}/HOME/"]\n', "your home directory")
+        (self.home / "Library").mkdir()
+        self.fails(f'[workspace]\ndirs = ["{self.home}/library"]\n', "Library")
+        self.fails(f'[workspace]\ndirs = ["{str(self.temp).upper()}"]\n',
+                   "an ancestor of your home directory")
+
+    def test_case_variants_of_system_dirs_are_rejected(self):
+        tried = 0
+        for path in ("/USR", "/volumes", "/LIBRARY", "/system/volumes/data", "/USERS",
+                     "/Private/Var/Folders"):
+            if not (os.path.isdir(path) and self.case_insensitive(path.lower())):
+                continue
+            tried += 1
+            with self.subTest(path=path):
+                self.fails(f'[workspace]\ndirs = ["{path}"]\n', "refusing")
+        if not tried:
+            self.skipTest("the root filesystem is case-sensitive")
+
+    def test_data_volume_alias_of_home_is_rejected(self):
+        alias = "/System/Volumes/Data" + str(self.home)
+        if not (os.path.isdir(alias) and os.path.samefile(alias, self.home)):
+            self.skipTest("no firmlinked data volume on this host")
+        self.fails(f'[workspace]\ndirs = ["{alias}"]\n', "your home directory")
+        self.assertEqual(self.load(f'[workspace]\ndirs = ["/System/Volumes/Data{self.ws}"]\n'),
+                         self.load(f'[workspace]\ndirs = ["{self.ws}"]\n'))
+
+    def test_loader_emits_the_canonical_path_it_validated(self):
+        alias = self.temp / "alias"
+        alias.symlink_to(self.ws)
+        spellings = [str(alias), f"{self.ws}/./proj/.."]
+        if self.case_insensitive(self.ws):
+            spellings += [str(self.ws).upper(), str(self.temp / "WORK SPACE")]
+        for spelling in spellings:
+            with self.subTest(spelling=spelling):
+                records = self.load(f'[workspace]\ndirs = ["{spelling}"]\n')
+                self.assertEqual(values(records, "WORKSPACE_DIR"), [("file", str(self.ws))])
+        # All the spellings name one directory, so one record survives.
+        quoted = ", ".join(f'"{s}"' for s in spellings + [str(self.ws)])
+        self.assertEqual(values(self.load(f"[workspace]\ndirs = [{quoted}]\n"), "WORKSPACE_DIR"),
+                         [("file", str(self.ws))])
+
+    def test_control_character_in_resolved_path_is_rejected(self):
+        target = self.temp / "bad\nname"
+        target.mkdir()
+        link = self.temp / "fine"
+        link.symlink_to(target)
+        self.fails(f'[workspace]\ndirs = ["{link}"]\n', "control character")
+
+    def test_keep_projects_cover_both_unicode_forms(self):
+        records = self.load('[workspace]\nkeep_projects = ["café", "plain"]\n')
+        self.assertEqual(values(records, "KEEP_PROJECT"),
+                         [("file", "café"), ("file", "café"), ("file", "plain")])
 
     def test_symlink_to_home_is_rejected(self):
         link = self.temp / "link"
