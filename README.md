@@ -75,8 +75,11 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
    *itself* whose name is exactly one of `node_modules`, `target`, `.venv`,
    `venv`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`,
    `.next`, `.lake` or `.gradle`, or a path inside a directory with such a name
-   that holds no tracked file at all. An ignored file inside an ordinary
-   tracked folder that happens to be called `venv` or `target`, an ignored
+   that holds no tracked file at all and whose contents git ignores as a whole
+   (a self-ignoring `.venv` whose own `.gitignore` is `*`, or a pattern like
+   `lib/*`). An ignored file inside an ordinary tracked folder that happens to
+   be called `venv` or `target`, an ignored file in an un-ignored `venv/` that
+   only its own pattern (`.env`, `*.key`) ignores, an ignored
    *file* (or symlink) with one of those names, and anything ignored by a
    global or `.git/info/exclude` pattern elsewhere all keep the worktree. The
    `Kept` line names the first such path

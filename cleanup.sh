@@ -65,7 +65,8 @@ LAKE_AGE_DAYS=${CLEAN_LAKE_AGE_DAYS:-7}
 # --force deletes git-ignored files, and the WIP check cannot see them, so such
 # a worktree is kept unless every ignored path is a directory git reports as
 # ignored itself with one of these exact names, or lies under a directory with
-# such a name that holds no tracked file (see ignored_path_regenerable).
+# such a name that holds no tracked file and whose contents git ignores as a
+# whole (see ignored_path_regenerable).
 # Generic names like build/ and dist/ are deliberately absent: a hand-made
 # file inside an ignored directory is invisible to git status.
 readonly REGENERABLE_IGNORED_DIRS=(node_modules target .venv venv __pycache__ .pytest_cache
@@ -138,7 +139,8 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Never with a nested repository, skip-worktree/assume-unchanged files,"
     echo "    an in-progress rebase/merge/cherry-pick/bisect or per-worktree refs"
     echo "  • Outside .loom/worktrees and .claude/worktrees, also only if every ignored"
-    echo "    path is an ignored directory (or inside one with no tracked files) named:"
+    echo "    path is an ignored directory (or inside one with no tracked files whose"
+    echo "    contents git ignores as a whole) named:"
     echo "${REGENERABLE_IGNORED_DIRS[*]}" | fold -s -w 66 | sed 's/ *$//; s/^/      /'
     echo "    then the parent directories that removal emptied (rmdir only)"
     echo "  • Feature branches for closed issues (feature/issue-*)"
@@ -814,15 +816,30 @@ tracked_under() (
     [ "$((n))" -gt 0 ]
 )
 
+# Succeeds when git ignores the contents of directory $2 of worktree $1 as a
+# whole: a made-up file name directly inside it is ignored (a self-ignoring
+# .venv whose .gitignore is "*", or a pattern like lib/*). An individually
+# ignored file (venv/.env under ".env") does not make its directory qualify.
+# The probe name has no leading dot, so a ".*" pattern cannot match it, and it
+# is never created. The "./" prefix keeps a leading ":" from reading as
+# pathspec magic (check-ignore rejects --literal-pathspecs). Any git error
+# (status other than 0 or 1) fails.
+contents_ignored() {
+    git -C "$1" check-ignore -q --no-index -- \
+        "./$2/clean-probe-$RANDOM$RANDOM$RANDOM" 2>/dev/null
+}
+
 # Succeeds when ignored record $2 of worktree $1 (relative, as git status
 # prints it) is a regenerable artifact. Only two shapes qualify:
 #   - git reports the directory itself as ignored (a record ending in "/")
 #     and its own name is in REGENERABLE_IGNORED_DIRS;
 #   - the record lies under a directory with such a name that holds no
-#     tracked file at all (so it is an artifact directory, not source).
+#     tracked file at all and whose contents git ignores as a whole
+#     (contents_ignored), so it is an artifact directory, not source.
 # The directory must be a real directory, not a symlink. An ignored file in an
-# ordinary tracked folder that happens to be called venv or target, and an
-# ignored file named like an artifact directory, never qualify.
+# ordinary tracked folder that happens to be called venv or target, an ignored
+# file in an un-ignored venv/ that only its own pattern (.env, *.key) ignores,
+# and an ignored file named like an artifact directory, never qualify.
 ignored_path_regenerable() {
     local wt="$1" rec="$2" path rest comp prefix=""
     path=${rec%/}
@@ -837,7 +854,8 @@ ignored_path_regenerable() {
         prefix=${prefix:+$prefix/}$comp
         regenerable_name "$comp" || continue
         [ -d "$wt/$prefix" ] && [ ! -L "$wt/$prefix" ] || continue
-        tracked_under "$wt" "$prefix" || return 0
+        ! tracked_under "$wt" "$prefix" || continue
+        ! contents_ignored "$wt" "$prefix" || return 0
     done
     return 1
 }
@@ -1425,14 +1443,13 @@ fi
 
 # Stale /tmp clones from dev tool sessions (PR reviews, issue work, etc.)
 # Detected structurally: any /private/tmp/<dir>/ that is a git repo.
-# (_CLEAN_TEST_TMP_ROOT replaces /private/tmp for the test suite only.)
 # `.git` may be a directory (regular clone) OR a file (`git worktree add` writes
 # `.git` as a file containing `gitdir: <path>`), so check existence — not type.
 # Safety: RECURSIVE idle check + lsof + worktree containment + never delete
 # uncommitted or unpushed work (a 1-hour threshold on the root mtime alone
 # deleted live agent worktrees whose deep files were being edited).
 term_line step "Temporary Git clones (idle >$TMP_AGE_HOURS hours)"
-for d in "${_CLEAN_TEST_TMP_ROOT:-/private/tmp}"/*/; do
+for d in /private/tmp/*/; do
     d="${d%/}"
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     [ -e "$d/.git" ] || continue

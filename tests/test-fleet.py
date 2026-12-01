@@ -689,44 +689,59 @@ class Fleet(unittest.TestCase):
             self.assertNotIn(str(ws2), status)
             self.assertTrue(ws2.is_dir())
 
-    def test_worktree_pass_skips_what_the_tmp_pass_evaluated(self):
+    def test_listed_directory_counts_only_when_git_ignores_it_as_a_whole(self):
         git, holder = self.closed_issue_repo()
-        tmp_root = self.root / "tmproot"
-        stale, hidden = tmp_root / "stale", tmp_root / "hidden"
-        holder(170, stale)
-        holder(171, hidden)
-        (stale / ".env").write_text("SECRET=1")  # the /tmp pass has no ignored check (#44)
-        (hidden / "tracked.txt").write_text("tracked\n")
-        git(hidden, "add", "tracked.txt")
-        git(hidden, "-c", "user.name=F", "-c", "user.email=f@example.test", "commit", "-q", "-m", "t")
-        git(hidden, "push", "-q", "origin", "feature/issue-171")
-        git(hidden, "update-index", "--skip-worktree", "tracked.txt")
-        (hidden / "tracked.txt").write_text("local edit\n")
-        self.backdate(tmp_root)
-        # Keep the system phase inside the fixture: no host scanners or tools.
-        self.stub("python3", 'case "$*" in *system_sweep.py*|*system_report.py*) exit 0;; esac\n'
-                  'exec /usr/bin/python3 "$@"')
-        # PATH is the stub dir plus /usr/bin:/bin: no brew, pnpm, pip, uv, bun,
-        # docker or npm, so those steps are skipped. Refuse to run otherwise.
-        for tool in ("brew", "pnpm", "pip", "uv", "bun", "docker", "npm"):
-            self.assertIsNone(shutil.which(tool, path=self.env["PATH"]), tool)
-        env = {"_CLEAN_TEST_TMP_ROOT": str(tmp_root)}
-        for mode in (["--check"], []):
-            result = self.cli(*mode, "--json", **env)  # whole workspace, all phases
-            self.assertEqual(result.returncode, 0, result.stderr)
-            items = json.loads(result.stdout)["items"]
-            mine = [(i["status"], i["reason"]) for i in items if i["path"] == str(stale)]
-            # One outcome, from the /tmp pass; the worktree pass does not repeat it.
-            self.assertEqual(mine, [("would_remove" if mode else "removed", "stale tmp worktree")])
-            self.assertEqual(stale.exists(), bool(mode))
-            mine = [(i["status"], i["reason"]) for i in items if i["path"] == str(hidden)]
-            self.assertEqual(mine, [("kept", "skip-worktree file: tracked.txt")])
-            self.assertEqual((hidden / "tracked.txt").read_text(), "local edit\n")
-        # Without the /tmp pass, the worktree pass applies the external bar.
-        result = self.cli("--check", "--worktrees-only", "--project", str(self.project), "--json", **env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        status = {i["path"]: (i["status"], i["reason"]) for i in json.loads(result.stdout)["items"]}
-        self.assertEqual(status[str(hidden)], ("kept", "skip-worktree file: tracked.txt"))
+        (self.project / ".gitignore").write_text(".env\n*.key\nnode_modules/\na/venv/*\n!a/venv/notes.txt\n")
+        (self.project / "x").mkdir()
+        (self.project / "x/.gitignore").write_text(".*\n!.gitignore\n")
+        git(self.project, "add", ".gitignore", "x/.gitignore")
+        git(self.project, "commit", "-q", "-m", "ignore rules")
+        git(self.project, "push", "-q", "origin", "main")
+        ext = self.root / "ext"
+        cases = {  # n: (worktree, Kept reason fragment)
+            # venv/ and .venv/ are not ignored; only their files are, one by one.
+            150: (ext / "wt150", "ignored file not regenerable: venv/.env"),
+            151: (ext / "wt151", "ignored file not regenerable: .venv/prod.key"),
+            152: (ext / "wt152", "ignored file not regenerable: a/b/venv/.env"),
+            # A ".*" pattern ignores any dot name in venv/, not its contents.
+            155: (ext / "wt155", "ignored file not regenerable: x/venv/.env"),
+            # Contents ignored as a whole, but a negation leaves a file untracked.
+            153: (ext / "wt153", "uncommitted/unpushed"),
+            154: (ext / "wt154", "uncommitted/unpushed"),
+        }
+        for n, (wt, _) in cases.items():
+            holder(n, wt)
+        files = {150: "venv/.env", 151: ".venv/prod.key", 152: "a/b/venv/.env",
+                 153: ".venv/keep.txt", 154: "a/venv/notes.txt", 155: "x/venv/.env"}
+        data = []
+        for n, f in files.items():
+            (cases[n][0] / f).parent.mkdir(parents=True, exist_ok=True)
+            (cases[n][0] / f).write_text("only copy")
+            data.append(cases[n][0] / f)
+        # 150 and 151 hold nothing else in the listed directory.
+        self.assertEqual(sorted(os.listdir(cases[150][0] / "venv")), [".env"])
+        self.assertEqual(sorted(os.listdir(cases[151][0] / ".venv")), ["prod.key"])
+        wt = cases[153][0]  # a self-ignoring .venv that re-includes one file
+        (wt / ".venv/.gitignore").write_text("*\n!keep.txt\n")
+        (wt / ".venv/lib").mkdir()
+        (wt / ".venv/lib/site.py").write_text("artifact")
+        wt = cases[154][0]  # a/venv/* ignores the contents, !a/venv/notes.txt does not
+        (wt / "a/venv/pkg").mkdir()
+        (wt / "a/venv/pkg/f").write_text("artifact")
+        # Positive: a self-ignoring .venv (its own "*"), a root-ignored
+        # node_modules/ and a venv/ under a/venv/* are still regenerable.
+        ok = ext / "wt160"
+        holder(160, ok)
+        (ok / ".venv/lib").mkdir(parents=True)
+        (ok / ".venv/.gitignore").write_text("*\n")
+        (ok / ".venv/pyvenv.cfg").write_text("home = /usr/bin\n")
+        (ok / ".venv/lib/site.py").write_text("artifact")
+        (ok / "node_modules/pkg").mkdir(parents=True)
+        (ok / "node_modules/pkg/index.js").write_text("artifact")
+        (ok / "a/venv/pkg").mkdir(parents=True)  # contents ignored by a/venv/*
+        (ok / "a/venv/pkg/f").write_text("artifact")
+        self.backdate(ext)
+        self.assert_kept_with_data(cases, data, removed=[(ok, "external worktree")])
 
     def test_prunable_records_are_proven_gone_before_pruning(self):
         git, holder = self.closed_issue_repo()
