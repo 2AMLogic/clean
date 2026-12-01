@@ -481,6 +481,51 @@ when they total at least 1 GiB, or at any size with `--aggressive`.
 `CLEAN_SCCACHE_MIN_MIB` sets the threshold in MiB. Preview mode reports sizes
 without stopping the server.
 
+## Versioned tool installs
+
+Some tools keep one directory per installed version and leave old ones behind,
+for example `~/.loom/opt/opencode-<version>/`. System cleanup removes an old
+version only when all of these hold:
+
+- It is a real directory (not a symlink) directly under `~/.loom/opt`, owned
+  by you, on the same filesystem, named `<tool>-<version>` with a version that
+  starts with `digits.digits`.
+- Every Loom config that exists could be read: `~/.loom/config.json`,
+  `~/.loom/fleet.json`, `~/.config/loom/config.json`, the Loom defaults file,
+  and the Loom configs of every workspace project. One unreadable config keeps
+  every version. Only a path with nothing at it counts as absent; a dangling
+  symlink, a directory or any other non-file there counts as unreadable.
+- It is not referenced (by its full directory name in a config, a
+  `<tool>_version` setting, a `LOOM_*_BIN` / `LOOM_*_VERSION` variable, or the
+  tool's binary on `PATH`), and another version of the same tool is. When no
+  version of a tool is referenced, all of them are kept. A referenced symlink
+  in the same directory, such as `tool-1.2 -> tool-1.2.5`, only keeps its
+  target; it does not count as a referenced version.
+- Its version is lower than every referenced version, comparing each
+  numeric component (`1.10` is higher than `1.9`). A higher version may be a
+  staged upgrade and is kept, as is any version whose order is unclear.
+- It is not the rollback copy, the highest version below the referenced one.
+  `--aggressive` removes the rollback copy too.
+- Nothing inside changed in the last 30 days, and no process has a file open
+  in it or names it on its command line, under either its `~/.loom` path or
+  its resolved real path. These checks and the directory's
+  identity are repeated immediately before deletion.
+
+Removal deletes the install itself (`node_modules/`, `package.json` and the
+rest) and `xdg/bin` and `xdg/cache`. It keeps the rest of `xdg/`, including
+`xdg/data` and `xdg/state`, which hold that version's session history and
+possibly credentials, and reports their size. A version directory left holding
+only that state is reported as kept ("install already removed") on later runs
+and is never a removal candidate again; delete it yourself once you no longer
+need its history. If a removal fails part-way, the run reports the version as
+failed with the bytes freed so far and exits nonzero; the next run tries again.
+
+`--check` prints one line per version directory: kept with the reason, or
+would remove with the bytes the install occupies. Runs scoped with `--project`
+or `CLEAN_PROJECTS` skip this step, since they do not scan every workspace
+project's config. The system report adds the same reason to each unreferenced
+version it lists.
+
 ## Requirements
 
 - **Python 3.9+** for workspace discovery and summaries
