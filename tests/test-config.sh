@@ -6,7 +6,8 @@
 # Hermetic: every run gets a throwaway HOME, TMPDIR and workspace, an empty
 # environment (env -i) and a PATH whose brew always fails, so the user's real
 # config, Docker, npm and gh are never consulted. Only --check runs, except the
-# invalid-config cases, which must abort before anything is touched.
+# invalid-config, refused-workspace and swapped-workspace cases, which must
+# abort before anything is touched.
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 script="$root/cleanup.sh"
@@ -54,7 +55,8 @@ config() { printf '%b' "$2" > "$F/$1.toml"; }
 WS="CLEAN_PROJECT_DIR=$F/projects"
 
 # 6. Golden: no config and an empty config. A tree without config.py cannot
-# validate CLEAN_PROJECT_DIR, so it refuses it; auto-detection still works.
+# validate CLEAN_PROJECT_DIR, --project or an auto-detected workspace, so it
+# refuses each of them.
 run "$WS" -- --projects-only --check --aggressive 2>&1 | normalize > "$F/text"
 run "$WS" -- --projects-only --check --aggressive --json 2>/dev/null | normalize > "$F/json"
 check "no config: text output matches golden" 'diff "$golden/check-projects-only.txt" "$F/text"'
@@ -80,8 +82,8 @@ check "no config.py: --project cannot be validated and is refused" \
 mkdir -p "$F/autohome/GitHub/auto"
 : > "$F/autohome/GitHub/auto/old.pyc"; touch -t 200001010000 "$F/autohome/GitHub/auto/old.pyc"
 out=$(RUN_SCRIPT="$F/copy/cleanup.sh" run "HOME=$F/autohome" -- --projects-only --check 2>&1); status=$?
-check "no config and no config.py: an auto-detected workspace is still scanned" \
-    '[ "$status" = 0 ] && [[ "$out" == *"[stray .pyc] $F/autohome/GitHub/auto/old.pyc"* ]]'
+check "no config and no config.py: an auto-detected workspace cannot be validated and is refused" \
+    '[ "$status" = 2 ] && [[ "$out" != *"Would remove"* ]] && [ -f "$F/autohome/GitHub/auto/old.pyc" ]'
 check "fixture untouched" 'diff -r "$F/before" "$F/projects"'
 
 # 7. Several workspace dirs, including one with a space and a ~/ entry.
@@ -348,6 +350,54 @@ out=$(run -- schedule status --config "$F/pycache.toml" 2>&1); status=$?
 check "clean schedule rejects --config" '[ "$status" != 0 ]'
 check "--help documents the config file" \
     '/bin/bash "$script" --help | grep -q "clean/config.toml"'
+
+# 11. An auto-detected workspace (no config, flag or variable) is held to the
+# same deny set: ~/GitHub as a symlink to the home directory is refused, not
+# skipped in favour of the next candidate, and nothing is listed or removed.
+mkdir -p "$F/ahome/Library/app" "$F/ahome/Projects/fallback"
+for p in "$F/ahome/Library/app" "$F/ahome/Projects/fallback"; do
+    : > "$p/old.pyc"; touch -t 200001010000 "$p/old.pyc"
+done
+ln -s "$F/ahome" "$F/ahome/GitHub"
+for mode in --check ""; do
+    rm -rf "$F/tmp"; mkdir -p "$F/tmp"
+    out=$(run "HOME=$F/ahome" -- --projects-only $mode 2>&1); status=$?
+    check "auto-detected ~/GitHub linked to the home directory is refused (${mode:-clean})" \
+        '[ "$status" = 2 ] && [[ "$out" == *"clean: auto-detected workspace '"'"'$F/ahome/GitHub'"'"' is your home directory"* ]] \
+            && [[ "$out" != *"Would remove"* && "$out" != *"Removing"* && "$out" != *"old.pyc"* ]] \
+            && [ -z "$(ls -A "$F/tmp")" ] && [ -f "$F/ahome/Library/app/old.pyc" ] \
+            && [ -f "$F/ahome/Projects/fallback/old.pyc" ]'
+done
+rm "$F/ahome/GitHub"
+out=$(run "HOME=$F/ahome" -- --projects-only --check 2>&1); status=$?
+check "a safe auto-detected workspace is scanned under its canonical path" \
+    '[ "$status" = 0 ] && [[ "$out" == *"[stray .pyc] $F/ahome/Projects/fallback/old.pyc"* ]] \
+        && [[ "$out" != *"Library"* ]]'
+
+# 12. CLEAN_PROJECT_DIR and an auto-detected workspace are re-checked before
+# listing too, like a workspace.dirs entry (the python3 shim above swaps the
+# directory for a symlink to the fixture home once the loader has returned).
+mkdir -p "$F/swap/auto/GitHub/proj"
+: > "$F/swap/auto/GitHub/proj/old.pyc"; touch -t 200001010000 "$F/swap/auto/GitHub/proj/old.pyc"
+swapped() {  # swapped NAME HOME DIR MESSAGE [VAR=value ...]
+    local name=$1 home=$2 dir=$3 want=$4 mode
+    shift 4
+    for mode in --check ""; do
+        out=$(run "HOME=$home" "PATH=$F/swap/bin:$F/bin:/usr/bin:/bin" "SWAP_DIR=$dir" "$@" -- --projects-only $mode 2>&1)
+        status=$?
+        check "$name swapped for a symlink after validation is refused (${mode:-clean})" \
+            '[ "$status" = 2 ] && [ -L "$dir" ] && [[ "$out" == *"clean: $want '"'"'$dir'"'"' changed after it was validated"* ]] \
+                && [[ "$out" != *"Would remove"* && "$out" != *"Removing"* && "$out" != *"Library"* ]] \
+                && [ -f "$home/Library/app/old.pyc" ] && [ -f "$dir.real/proj/old.pyc" ]'
+        rm "$dir"
+        mv "$dir.real" "$dir"
+    done
+}
+swapped "CLEAN_PROJECT_DIR" "$F/swap/home" "$F/swap/ws" "CLEAN_PROJECT_DIR" \
+    "CLEAN_PROJECT_DIR=$F/swap/ws"
+mkdir -p "$F/swap/auto/Library/app"
+: > "$F/swap/auto/Library/app/old.pyc"; touch -t 200001010000 "$F/swap/auto/Library/app/old.pyc"
+swapped "auto-detected workspace" "$F/swap/auto" "$F/swap/auto/GitHub" "auto-detected workspace"
 
 if [ "$FAILS" -gt 0 ]; then echo "$FAILS failure(s)"; exit 1; fi
 echo "all config tests passed"

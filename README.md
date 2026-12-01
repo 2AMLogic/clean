@@ -157,12 +157,15 @@ Auto-detection uses only the first of the last four that exists. Override with:
 CLEAN_PROJECT_DIR=~/code clean
 ```
 
-`CLEAN_PROJECT_DIR` must pass the same checks as a `workspace.dirs` entry (see
-[Validation](#config-file)): it cannot be `/`, your home directory or one of
-its ancestors, `~/Library`, `~/Documents` and similar folders, a system
-directory or a volume root, under any spelling. Otherwise the run stops with
-exit status 2 before anything is cleaned. This applies whether or not a config
-file exists.
+`CLEAN_PROJECT_DIR` and the auto-detected directory must pass the same checks
+as a `workspace.dirs` entry (see [Validation](#config-file)): neither can be
+`/`, your home directory or one of its ancestors, `~/Library`, `~/Documents`
+and similar folders, a system directory or a volume root, under any spelling.
+Otherwise the run stops with exit status 2 before anything is cleaned; a
+refused `~/GitHub` is not skipped in favour of `~/Projects`. This applies
+whether or not a config file exists. Each is checked again just before its
+projects are listed, so one replaced by a symlink in between also stops the
+run.
 
 ## Scheduled fleet runs
 
@@ -394,7 +397,8 @@ require Python 3.
 Scheduled runs read the same [config file](#config-file) as interactive runs,
 at run time, so edits apply without reinstalling. `CLEAN_CONFIG` and
 `XDG_CONFIG_HOME` are captured at installation (as absolute paths), and an
-invalid config file fails the installation. Threshold variables set at
+invalid config file, a refused workspace or a refused `CLEAN_PROJECTS` entry
+fails the installation before the job is written or loaded. Threshold variables set at
 installation are baked into the job and override the file, and
 `clean --show-config` in a terminal does not see them; prefer the config
 file for scheduled settings.

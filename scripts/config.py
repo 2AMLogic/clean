@@ -392,9 +392,15 @@ def resolve(environ, flag=None):
     elif file_dirs is not None:
         settings["workspace.dirs"] = ("file", file_dirs, None)
     else:
+        # The first candidate that exists is the workspace. It is held to the
+        # same deny set; a refused one is an error, not a reason to try the next.
         home = home_dir(environ)
         found = [home + "/" + d for d in AUTO_WORKSPACES if os.path.isdir(home + "/" + d)]
-        settings["workspace.dirs"] = ("default", found[:1], "auto-detected" if found else
+        if found:
+            real, _ = workspace_root(None, f"auto-detected workspace {found[0]!r}", found[0],
+                                     home, deny_rules(home))
+            found = [real]
+        settings["workspace.dirs"] = ("default", found, "auto-detected" if found else
                                       "none found")
 
     keep = env_value(environ, "CLEAN_KEEP_PROJECTS")
@@ -447,6 +453,17 @@ def show_lines(path, origin, settings):
 
 
 def main(argv, environ):
+    """Run one command. Any unexpected failure is one line and exit 2, so
+    cleanup.sh still aborts before anything is cleaned."""
+    try:
+        return command(argv, environ)
+    except Exception as err:
+        print(f"clean: internal error in config.py: {type(err).__name__}: {err}",
+              file=sys.stderr)
+        return 2
+
+
+def command(argv, environ):
     usage = "usage: config.py load|show|check [--config FILE] | projects DIR..."
     if argv and argv[0] == "projects":
         try:

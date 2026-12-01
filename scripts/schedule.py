@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from config import resolve as resolve_config
+from config import ConfigError, check_projects, resolve as resolve_config
 from system_report import disk_floor, human
 
 LABEL = "io.github.2amlogic.clean"
@@ -73,6 +73,12 @@ def install(plist, log, domain, interval):
     env = job_environment(os.environ)
     # Validate the config file the job will read, now rather than at 3 a.m.
     resolve_config({**env, "HOME": str(Path.home())})
+    # And CLEAN_PROJECTS, which the loader leaves to cleanup.sh's own check.
+    if "CLEAN_PROJECTS" in env:
+        projects = env["CLEAN_PROJECTS"].split(os.pathsep)
+        if "" in projects:
+            raise ConfigError("clean: CLEAN_PROJECTS contains an empty path")
+        check_projects(projects, {**env, "HOME": str(Path.home())})
     log.parent.mkdir(parents=True, exist_ok=True)
     desired = plistlib.dumps({
         "Label": LABEL, "ProgramArguments": [str(SCRIPT), "schedule", "run"],

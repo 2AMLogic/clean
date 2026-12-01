@@ -268,19 +268,20 @@ case "$PHASE" in
 esac
 
 # Optional config file. Without one (and without --config / CLEAN_CONFIG) the
-# loader runs only to validate a CLEAN_PROJECT_DIR that selects the workspace;
-# otherwise the environment/defaults above apply unchanged.
+# loader runs only to validate the workspace that CLEAN_PROJECT_DIR or
+# auto-detection selected; otherwise the environment/defaults above apply.
 # scripts/config.py resolves flag > env > file > default and validates the
 # file; any error aborts here, before anything is cleaned.
 PROJECT_DIRS=()
 VALIDATED_DIRS=()
+WORKSPACE_LABEL="workspace.dirs entry"
 [ -z "$PROJECT_DIR" ] || PROJECT_DIRS=("$PROJECT_DIR")
 KEEP_PROJECTS=${CLEAN_KEEP_PROJECTS:-}
 KEEP_REASON=CLEAN_KEEP_PROJECTS
 if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
     || [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ] \
     || [ -L "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ] \
-    || { [ -n "${CLEAN_PROJECT_DIR:-}" ] && [ "$EXPLICIT_PROJECTS" = false ]; }; then
+    || { [ -n "$PROJECT_DIR" ] && [ "$EXPLICIT_PROJECTS" = false ]; }; then
     cfg=$(python3 -I -B "$SCRIPT_DIR/scripts/config.py" load ${CONFIG_FLAG:+--config "$CONFIG_FLAG"}) || exit 2
     PROJECT_DIRS=()
     KEEP_PROJECTS=""
@@ -289,7 +290,12 @@ if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
             "") ;;
             WORKSPACE_DIR)
                 PROJECT_DIRS+=("$value")
-                [ "$source" != file ] || VALIDATED_DIRS+=("$value") ;;
+                VALIDATED_DIRS+=("$value")
+                case "$source" in
+                    env) WORKSPACE_LABEL=CLEAN_PROJECT_DIR ;;
+                    default) WORKSPACE_LABEL="auto-detected workspace" ;;
+                    *) WORKSPACE_LABEL="workspace.dirs entry" ;;
+                esac ;;
             KEEP_PROJECT)
                 KEEP_PROJECTS="${KEEP_PROJECTS:+$KEEP_PROJECTS:}$value"
                 [ "$source" = env ] || KEEP_REASON=workspace.keep_projects ;;
@@ -308,9 +314,9 @@ for value in "$VENV_AGE_DAYS" "$TMP_AGE_HOURS" "$PYCACHE_AGE_DAYS" "$TARGET_AGE_
     [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || die "age thresholds must be positive decimal integers (1–99999)"
 done
 
-# scripts/config.py validated each workspace.dirs entry and emitted its
-# canonical physical path. Listing happens later, so confirm the path is still
-# that directory: not a symlink, and still its own physical path. A directory
+# scripts/config.py validated each workspace dir (workspace.dirs entry,
+# CLEAN_PROJECT_DIR or auto-detected) and emitted its canonical physical
+# path. Listing happens later, so confirm the path is still that directory: not a symlink, and still its own physical path. A directory
 # swapped for a symlink (to the home directory, say) after validation would
 # otherwise have its target's children listed as projects.
 verify_workspace_dir() {
@@ -318,7 +324,7 @@ verify_workspace_dir() {
     for validated in ${VALIDATED_DIRS[@]+"${VALIDATED_DIRS[@]}"}; do
         [ "$validated" = "$1" ] || continue
         [ ! -L "$1" ] && [ "$(cd -- "$1" 2>/dev/null && pwd -P)" = "$1" ] \
-            || die "workspace.dirs entry '$1' changed after it was validated; refusing to treat its children as projects"
+            || die "$WORKSPACE_LABEL '$1' changed after it was validated; refusing to treat its children as projects"
     done
 }
 if [ "$EXPLICIT_PROJECTS" = false ]; then
