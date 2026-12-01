@@ -726,6 +726,10 @@ class Fleet(unittest.TestCase):
             # A symlink with an allowlisted name, and a nested repo in node_modules/.
             162: (ign("node_modules"), "node_modules\n", ()),
             163: ("nested repository: node_modules/pkg", None, ()),
+            # B7: inside an ignored directory that holds a tracked file, git
+            # reports a child directory no pattern names as its own record.
+            176: (ign("config/venv/"), "config/\n", ("config/venv/prod.env",)),
+            177: (ign("data/x/target/"), "data/\n", ("data/x/target/notes.txt",)),
         }
         data = []
         for n, (_, gitignore, files) in cases.items():
@@ -734,6 +738,10 @@ class Fleet(unittest.TestCase):
             if gitignore is not None:  # this branch's own rules, on its remote
                 (wt / ".gitignore").write_text(gitignore)
                 git(wt, "add", "-f", ".gitignore")
+                for tracked in {176: ("config/example.yml",), 177: ("data/README", "data/x/keep")}.get(n, ()):
+                    (wt / tracked).parent.mkdir(parents=True, exist_ok=True)
+                    (wt / tracked).write_text("tracked inside an ignored directory")
+                    git(wt, "add", "-f", tracked)
                 git(wt, "commit", "-q", "-m", "own ignore rules")
                 git(wt, "push", "-q", "origin", f"feature/issue-{n}")
             for f in files:

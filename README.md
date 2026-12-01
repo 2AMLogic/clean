@@ -76,7 +76,10 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
    `.git/info/exclude` or `core.excludesFile`), is a real directory and not a
    symlink, and is named exactly `node_modules`, `target`, `.venv`, `venv`,
    `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.next`,
-   `.lake` or `.gradle`. Any other ignored path keeps the worktree, and the
+   `.lake` or `.gradle`, and does not sit inside another ignored directory
+   (inside an ignored `config/` that holds a committed file, git reports a
+   hand-made `config/venv/` as its own record although no pattern names it).
+   Any other ignored path keeps the worktree, and the
    `Kept` line names the first one: an ignored file, including one inside a
    `venv/` (`venv/.env` under `.env`, or under a whitelist-style `*` / `!*/`
    `.gitignore`), and a directory with any other name. Two cases keep more

@@ -813,12 +813,19 @@ regenerable_name() {
 # directory, it is a real directory and not a symlink, and its own name is in
 # REGENERABLE_IGNORED_DIRS. Any other record (an ignored file, a file inside
 # venv/ ignored by .env or *.key, a directory with another name) fails.
+# Git also prints a directory record that no pattern names when the directory
+# sits inside an ignored directory holding a tracked file (config/ ignored,
+# config/example.yml committed, config/venv/ hand-made), so a record whose
+# parent is ignored fails too, as does one whose parent cannot be checked.
 ignored_path_regenerable() {
-    local wt="$1" rec="$2" path
+    local wt="$1" rec="$2" path rc=0
     path=${rec%/}
     [ "$path" != "$rec" ] && [ -n "$path" ] || return 1
     regenerable_name "${path##*/}" || return 1
-    [ -d "$wt/$path" ] && [ ! -L "$wt/$path" ]
+    [ -d "$wt/$path" ] && [ ! -L "$wt/$path" ] || return 1
+    case "$path" in */*) ;; *) return 0 ;; esac
+    git -C "$wt" check-ignore -q --no-index -- "./${path%/*}" 2>/dev/null || rc=$?
+    [ "$rc" -eq 1 ]   # 0: parent ignored; above 1: git failed. Both keep.
 }
 
 # Prints why worktree $1 holds git-ignored content that may be the only copy
