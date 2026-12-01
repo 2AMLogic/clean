@@ -260,6 +260,9 @@ tmp_days = 7
 session_days = 3
 scratch_days = 7
 npx_days = 7
+
+[retention]
+codex_sessions_days = 30                  # off unless set; at least 7
 ```
 
 | Key | Environment variable | Default |
@@ -280,9 +283,12 @@ npx_days = 7
 | `scratch.session_days` | `CLEAN_SESSION_AGE_DAYS` | `3` |
 | `scratch.scratch_days` | `CLEAN_SCRATCH_AGE_DAYS` | `7` |
 | `scratch.npx_days` | `CLEAN_NPX_AGE_DAYS` | `7` |
+| `retention.codex_sessions_days` | none | off |
 
 The `[scratch]` keys and `sccache_min_mib` configure the
 [scratch and package-cache sweep](#scratch-directories-and-package-caches).
+`[retention]` turns on [session history pruning](#session-history); it can
+only be set in the file.
 
 - **Location**: `--config FILE` beats `CLEAN_CONFIG=FILE`, which beats
   `${XDG_CONFIG_HOME:-~/.config}/clean/config.toml`. A missing default file is
@@ -480,6 +486,62 @@ For sccache, it stops the cache server and reclaims recognized cache objects
 when they total at least 1 GiB, or at any size with `--aggressive`.
 `CLEAN_SCCACHE_MIN_MIB` sets the threshold in MiB. Preview mode reports sizes
 without stopping the server.
+
+## Session history
+
+Agent CLIs keep every session on disk. `clean` reports these stores under
+"Large tool homes" and, by default, deletes none of them. Pruning Codex
+session history is opt-in:
+
+```toml
+[retention]
+codex_sessions_days = 30
+```
+
+With the key set, the "Session history" step removes Codex rollout files whose
+modification time is more than that many days old. The value must be an
+integer from 7 to 99999; anything else (`3`, `"30"`, `30.5`, `true`) stops the
+run with exit status 2 before anything is cleaned. There is no environment
+variable for it. Without the key the step does not run and no file is
+examined.
+
+What is eligible, and nothing else:
+
+- Regular files named `rollout-*.jsonl` (or `.jsonl.gz`, `.jsonl.zst`) in the
+  `YYYY/MM/DD` directories under `~/.codex/sessions`.
+- `~/.codex` and `~/.codex/sessions` must be real directories you own, not
+  symlinks; otherwise the step is skipped. Directories are opened without
+  following symlinks, so nothing is reached through a link, and files on
+  another filesystem or owned by someone else are kept.
+- Files with more than one hard link are kept.
+- Files any process has open, or whose path appears in a running command,
+  are kept. The step takes one `lsof` snapshot; if it cannot, it keeps every
+  file and says why.
+- Each file is checked again just before it is unlinked, and kept if it
+  changed.
+- `auth.json`, `config.toml`, `history.jsonl`, `session_index.jsonl` and any
+  `*.sqlite*` file are never touched.
+
+Day, month and year directories that the run emptied are removed afterwards;
+`~/.codex/sessions` itself never is. `--check` reports the count and bytes it
+would remove and the files it keeps by reason (recent, open, hard-linked) and
+changes nothing. Runs scoped with `--project` or `CLEAN_PROJECTS` skip the
+step.
+
+`~/.codex/session_index.jsonl` is not edited, so it keeps entries for deleted
+rollout files. Whether `codex resume` tolerates such entries has **not been
+verified**; expect pruned sessions to be missing from, or fail to open in,
+the resume list.
+
+The report adds one line under each store of 1 GiB or more:
+
+- `~/.codex/sessions`, when `codex_sessions_days` is unset: the key to set.
+- `~/.claude/projects`: Claude Code prunes its own transcripts with the
+  `cleanupPeriodDays` setting in `~/.claude/settings.json`; `clean` does not
+  prune this store.
+- `~/.codex/thread_history_*.sqlite`: report only; `clean` never modifies
+  another application's database.
+- `~/.local/state/*`: report only.
 
 ## Requirements
 

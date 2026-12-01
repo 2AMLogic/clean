@@ -6,8 +6,8 @@ Usage: config.py load|show|check [--config FILE]
 Precedence per key: flag > environment > config file > built-in default.
 An empty environment variable counts as unset. `load` prints one record per
 line, KEY<TAB>SOURCE<TAB>VALUE, for cleanup.sh; list keys repeat the line once
-per element; the cache and scratch sweep's settings appear only when the file
-sets them. Values never contain control characters, so lines are safe to
+per element; the cache and scratch sweep's settings and [retention] keys
+appear only when the file sets them. Values never contain control characters, so lines are safe to
 split on tab. `show` prints a human-readable table; `check` only validates. `projects`
 checks the directories named by --project or CLEAN_PROJECTS and prints nothing.
 Every error is printed as "clean: <file>: <message>" and exits with status 2,
@@ -50,6 +50,7 @@ SCHEMA = {
     "thresholds": tuple(key for key, _, _, _ in THRESHOLDS) + ("sccache_min_mib",),
     "scratch": ("roots", "pattern") + tuple(
         key for table, key, _, _, _ in SWEEP_LIMITS if table == "scratch"),
+    "retention": ("codex_sessions_days",),
 }
 THRESHOLD_MAX = 99999
 # Same rule and message as the check in cleanup.sh.
@@ -519,6 +520,32 @@ def sweep_settings(path, doc, environ, settings):
             settings[name] = ("default", default, None)
 
 
+# [retention]: opt-in pruning of agent session history. Off unless the file
+# sets a key; there is no environment variable. The floor keeps a typo such
+# as 3 from deleting this week's sessions.
+RETENTION_MIN = 7
+
+
+def retention_days(path, name, value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        fail(path, f"{name} must be an integer from {RETENTION_MIN} to {THRESHOLD_MAX} "
+                   f"(got {value!r})")
+    if not RETENTION_MIN <= value <= THRESHOLD_MAX:
+        fail(path, f"{name} must be from {RETENTION_MIN} to {THRESHOLD_MAX} (got {value}); "
+                   "remove the key to turn pruning off")
+    return value
+
+
+def retention_settings(path, doc, settings):
+    retention = doc.get("retention", {})
+    name = "retention.codex_sessions_days"
+    if "codex_sessions_days" in retention:
+        value = retention_days(path, name, retention["codex_sessions_days"])
+        settings[name] = ("file", value, None)
+    else:
+        settings[name] = ("default", "off", None)
+
+
 def env_value(environ, key):
     value = environ.get(key, "")
     if value and CONTROL.search(value):
@@ -584,6 +611,7 @@ def resolve(environ, flag=None):
         else:
             settings[name] = ("default", default, None)
     sweep_settings(path, doc, environ, settings)
+    retention_settings(path, doc, settings)
     return path, origin, settings
 
 
@@ -612,6 +640,9 @@ def load_lines(settings):
         source, value, _ = settings[f"{table}.{key}"]
         if source == "file":
             lines.append(f"{out}\tfile\t{value}")
+    source, value, _ = settings["retention.codex_sessions_days"]
+    if source == "file":
+        lines.append(f"RETENTION_CODEX_SESSIONS_DAYS\tfile\t{value}")
     return lines
 
 

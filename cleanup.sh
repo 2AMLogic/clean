@@ -190,6 +190,7 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  [thresholds]  venv_days, pycache_days, target_days, node_modules_days,"
     echo "                worktree_days, lake_days, tmp_clone_hours, sccache_min_mib"
     echo "  [scratch]     roots, pattern, tmp_days, session_days, scratch_days, npx_days"
+    echo "  [retention]   codex_sessions_days (off unless set; at least 7)"
     echo "  Precedence: flag > environment > config file > built-in default."
     echo "  Unknown keys, wrong types and unsafe workspace dirs are errors."
     echo ""
@@ -290,6 +291,9 @@ WORKSPACE_LABEL="workspace.dirs entry"
 [ -z "$PROJECT_DIR" ] || PROJECT_DIRS=("$PROJECT_DIR")
 KEEP_PROJECTS=${CLEAN_KEEP_PROJECTS:-}
 KEEP_REASON=CLEAN_KEEP_PROJECTS
+# Set only by [retention] in the config file. Start empty: bash imports
+# environment variables as shell variables, so one of this name must not leak in.
+RETENTION_CODEX_SESSIONS_DAYS=""
 if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
     || [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ] \
     || [ -L "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ] \
@@ -330,6 +334,7 @@ if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
             SCRATCH_SCRATCH_DAYS) export CLEAN_SCRATCH_AGE_DAYS=$value ;;
             SCRATCH_NPX_DAYS) export CLEAN_NPX_AGE_DAYS=$value ;;
             SCCACHE_MIN_MIB) export CLEAN_SCCACHE_MIN_MIB=$value ;;
+            RETENTION_CODEX_SESSIONS_DAYS) RETENTION_CODEX_SESSIONS_DAYS=$value ;;
             *) die "internal error: unexpected config key '$key'" ;;
         esac
     done <<< "$cfg"
@@ -1545,6 +1550,13 @@ sweep_mode=clean
 [ "$CHECK_MODE" = false ] || sweep_mode=check
 sweep_args=(--mode "$sweep_mode")
 [ "$AGGRESSIVE_MODE" = false ] || sweep_args+=(--aggressive)
+# Session history pruning is opt-in, passed as an argument, and skipped in scoped runs.
+if [ -n "$RETENTION_CODEX_SESSIONS_DAYS" ] && [ "$EXPLICIT_PROJECTS" = true ]; then
+    term_line skipped "  Skipped" "  $HOME/.codex/sessions (session history omitted from scoped runs)"
+    record_item skipped "$HOME/.codex/sessions" "session history omitted from scoped runs"
+elif [ -n "$RETENTION_CODEX_SESSIONS_DAYS" ]; then
+    sweep_args+=(--codex-sessions-days "$RETENTION_CODEX_SESSIONS_DAYS")
+fi
 python3 -B "$SCRIPT_DIR/scripts/system_sweep.py" "${sweep_args[@]}" || step_failed "system caches" "cache or scratch pass failed"
 echo ""
 
@@ -2254,7 +2266,7 @@ fi  # worktree phase
 
 if [ "$RUN_SYSTEM" = true ]; then
     if command -v python3 >/dev/null; then
-        python3 -B "$SCRIPT_DIR/scripts/system_report.py" "${PROJECTS[@]}" || step_failed "system report" "diagnostics failed"
+        python3 -B "$SCRIPT_DIR/scripts/system_report.py" ${RETENTION_CODEX_SESSIONS_DAYS:+--codex-sessions-days "$RETENTION_CODEX_SESSIONS_DAYS"} "${PROJECTS[@]}" || step_failed "system report" "diagnostics failed"
     else
         echo "  System diagnostics skipped: python3 unavailable"
         record_item skipped "system report" "python3 unavailable"

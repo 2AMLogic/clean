@@ -185,5 +185,39 @@ esac
             self.assertFalse((home / "launchctl-called").exists())
 
 
+class RetentionHints(unittest.TestCase):
+    def test_hint_per_store(self):
+        home = Path("/fixture/home")
+        big, small = report.GIB, report.GIB - 1
+        codex = home / ".codex/sessions"
+        self.assertIn("[retention] codex_sessions_days", report.retention_hint(home, codex, big))
+        self.assertIsNone(report.retention_hint(home, codex, big, "30"))
+        self.assertIsNone(report.retention_hint(home, codex, small))
+        claude = report.retention_hint(home, home / ".claude/projects", big)
+        self.assertIn("cleanupPeriodDays", claude)
+        self.assertIn("clean does not prune", claude)
+        sqlite = report.retention_hint(home, home / ".codex/thread_history_1.sqlite", big)
+        self.assertIn("never modifies", sqlite)
+        state = report.retention_hint(home, home / ".local/state/app-1a2b", big)
+        self.assertIn("Report only", state)
+        self.assertIsNone(report.retention_hint(home, home / ".elan", big))
+
+    def test_tool_homes_prints_the_hint_and_touches_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sessions = home / ".codex/sessions/2025/01/01"
+            sessions.mkdir(parents=True)
+            rollout = sessions / "rollout-a.jsonl"
+            rollout.write_text("x")
+            os.utime(rollout, (1, 1))
+            env = {"ELAN_HOME": str(home / ".elan"), "RUSTUP_HOME": str(home / ".rustup")}
+            with patch.object(report, "HINT_MIN", 0), patch.dict(os.environ, env):
+                text = output(report.tool_homes, home, [])
+                self.assertIn("codex_sessions_days", text)
+                text = output(report.tool_homes, home, [], "30")
+                self.assertNotIn("codex_sessions_days", text)
+            self.assertTrue(rollout.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

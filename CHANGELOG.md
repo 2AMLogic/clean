@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in pruning of Codex session history: `[retention] codex_sessions_days = N` (7 or more) in the config file removes `rollout-*.jsonl` files older than N days from the dated directories under `~/.codex/sessions`, keeping open, hard-linked and recent files, and removes date directories it empties. Off by default; skipped in `--project` runs. The report suggests a setting for each large agent-history store. (#32)
+
 ### Changed
 
 - Package-manager and toolchain locations are refused as workspaces: `/usr/local`, `~/.local`, and anything inside `/opt/homebrew`, `/usr/local/Cellar`, `/usr/local/Caskroom`, `/usr/local/Homebrew`, `/Library/Developer`, `~/.config`, `~/.cache`, `~/.local/share`, `~/.local/lib`, `~/.local/state`, `~/.cargo`, `~/.rustup` and `~/.elan`, or the trees that `CARGO_HOME`, `RUSTUP_HOME`, `ELAN_HOME`, `HOMEBREW_CELLAR` and `HOMEBREW_REPOSITORY` name. A config file that lists one of them now stops with exit status 2. Volume roots stay refused; use a subdirectory of the volume. (#43)

@@ -529,7 +529,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("thresholds.tmp_clone_hours = 5  (env: CLEAN_TMP_AGE_HOURS)", out)
         self.assertIn("thresholds.pycache_days = 14  (default)", out)
         self.assertEqual(len(out.splitlines()),
-                         3 + len(config.THRESHOLDS) + 2 + len(config.SWEEP_LIMITS))
+                         3 + len(config.THRESHOLDS) + 2 + len(config.SWEEP_LIMITS) + 1)
 
     def test_usage(self):
         for argv in ((), ("nope",), ("load", "--config"), ("load", "--config", ""),
@@ -919,6 +919,61 @@ class SweepConfigTests(unittest.TestCase):
         status, shown, _ = self.run_main("show", env=self.env)
         self.assertIn("scratch.roots = []  (default)", shown)
         self.assertIn("scratch.pattern = none  (default: mktemp-style names)", shown)
+
+
+
+class RetentionConfigTests(unittest.TestCase):
+    """[retention] codex_sessions_days: opt-in, file only, a floor of 7."""
+    setUp = ConfigTests.setUp
+    write = ConfigTests.write
+    run_main = ConfigTests.run_main
+    load = ConfigTests.load
+    fails = ConfigTests.fails
+    NAME = "retention.codex_sessions_days"
+
+    def retention(self, records):
+        return [r for r in records if r[0].startswith("RETENTION_")]
+
+    def test_validation_errors(self):
+        cases = [
+            ("[retention]\ncodex_sessions_days = 3\n", f"{self.NAME} must be from 7 to 99999 (got 3)"),
+            ("[retention]\ncodex_sessions_days = 6\n", f"{self.NAME} must be from 7 to 99999"),
+            ("[retention]\ncodex_sessions_days = 0\n", f"{self.NAME} must be from 7 to 99999"),
+            ("[retention]\ncodex_sessions_days = -30\n", f"{self.NAME} must be from 7 to 99999"),
+            ("[retention]\ncodex_sessions_days = 100000\n", f"{self.NAME} must be from 7 to 99999"),
+            ('[retention]\ncodex_sessions_days = "30"\n', f"{self.NAME} must be an integer from 7"),
+            ("[retention]\ncodex_sessions_days = 30.0\n", f"{self.NAME} must be an integer"),
+            ("[retention]\ncodex_sessions_days = true\n", f"{self.NAME} must be an integer"),
+            ("[retention]\ncodex_session_days = 30\n",
+             "unknown key 'retention.codex_session_days' (did you mean 'codex_sessions_days'?)"),
+            ("[retention]\nclaude_projects_days = 30\n", "unknown key 'retention.claude_projects_days'"),
+            ("[thresholds]\ncodex_sessions_days = 30\n",
+             "unknown key 'thresholds.codex_sessions_days'"),
+            ("retention = 30\n", "'retention' must be a table"),
+        ]
+        for text, message in cases:
+            with self.subTest(text=text):
+                self.fails(text, message)
+
+    def test_off_unless_the_file_sets_it(self):
+        self.assertEqual(self.retention(self.load()), [])
+        self.assertEqual(self.retention(self.load("")), [])
+        self.assertEqual(self.retention(self.load("[retention]\n")), [])
+        # No environment variable selects it.
+        env = {"RETENTION_CODEX_SESSIONS_DAYS": "7", "CLEAN_CODEX_SESSIONS_DAYS": "7"}
+        self.assertEqual(self.retention(self.load("", env)), [])
+        status, shown, _ = self.run_main("show", env=self.env)
+        self.assertIn(f"{self.NAME} = off  (default)", shown)
+
+    def test_file_value_is_emitted_and_shown(self):
+        for days in (7, 30, 99999):
+            with self.subTest(days=days):
+                text = f"[retention]\ncodex_sessions_days = {days}\n"
+                self.assertEqual(self.retention(self.load(text)),
+                                 [["RETENTION_CODEX_SESSIONS_DAYS", "file", str(days)]])
+                status, shown, _ = self.run_main("show", "--config", self.write(text), env=self.env)
+                self.assertEqual(status, 0)
+                self.assertIn(f"{self.NAME} = {days}  (file)", shown)
 
 
 if __name__ == "__main__":
