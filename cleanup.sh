@@ -117,7 +117,8 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Homebrew, npm, pnpm, pip, bun, uv caches"
     echo "  • HuggingFace cache (info only — interactive cleanup recommended)"
     echo "  • Docker (containers >24h old, dangling images, unused volumes, build cache)"
-    echo "  • Stale /tmp clones (>$TMP_AGE_HOURS h idle, no open handles, no uncommitted/unpushed work)"
+    echo "  • Stale /tmp clones (>$TMP_AGE_HOURS h idle, no open handles, no uncommitted/unpushed work;"
+    echo "    a linked worktree there also needs every ignored path to be regenerable)"
     echo "  • VS Code extension caches"
     echo "  • System logs >30 days old"
     echo ""
@@ -1494,6 +1495,13 @@ for d in /private/tmp/*/; do
     fi
 
     if [ -f "$d/.git" ]; then
+        # `git worktree remove` deletes git-ignored files, and a worktree here
+        # may be one a person made: the same bar as any other worktree outside
+        # the managed roots (unrecoverable_ignored_reason).
+        if reason=$(unrecoverable_ignored_reason "$d"); then
+            keep_item "$d" "$reason"
+            continue
+        fi
         # Linked worktree (`.git` is a gitdir pointer file): remove via git so
         # the parent repo's metadata stays consistent. No --force and no rm -rf
         # fallback — if git refuses (state changed since our checks), keep it.
@@ -1510,6 +1518,8 @@ for d in /private/tmp/*/; do
             fi
         else
             record_item would_remove "$d" "stale tmp worktree" "$((size_kib * 1024))"
+            # The branch step previews a closed-issue branch this frees.
+            WT_WOULD_REMOVE+="$physical_d"$'\n'
         fi
     else
         remove_item "$d" "stale tmp clone"

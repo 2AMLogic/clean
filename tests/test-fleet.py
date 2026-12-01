@@ -258,6 +258,34 @@ class Fleet(unittest.TestCase):
                 git(self.project, "worktree", "lock", "--reason", lock, str(wt))
         return git, holder
 
+    def test_tmp_worktree_gets_the_external_bar_and_frees_its_branch_in_preview(self):
+        # The /tmp pass scans the literal /private/tmp, so the fixtures live
+        # there. --check only: this run includes the system phase. The git
+        # stub hides every other /private/tmp entry from the pass.
+        git, holder = self.closed_issue_repo()
+        tmp = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="clean-fixture-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        clean, env_file = Path(f"{tmp}-a"), Path(f"{tmp}-b")
+        for n, wt in ((201, clean), (202, env_file)):
+            holder(n, wt)
+            self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        (env_file / ".env").write_text("only copy")
+        self.backdate(clean, env_file)
+        self.stub("python3", 'case "$*" in *system_sweep.py*|*system_report.py*) exit 0;; esac\n'
+                  'exec /usr/bin/python3 "$@"')
+        self.stub("git", f'case "$*" in *"{tmp}"*) ;; *"/private/tmp/"*) exit 1;; esac\n'
+                  'exec /usr/bin/git "$@"')
+        result = self.cli("--check", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = {i["path"]: (i["status"], i["reason"]) for i in json.loads(result.stdout)["items"]}
+        self.assertEqual(status[str(clean)], ("would_remove", "stale tmp worktree"))
+        self.assertEqual(status[str(env_file)], ("kept", "ignored file not regenerable: .env"))
+        self.assertEqual(status[f"{self.project}:feature/issue-201"], ("would_remove", "closed issue"))
+        self.assertEqual(status[f"{self.project}:feature/issue-202"],
+                         ("kept", f"checked out in worktree {env_file}"))
+        self.assertTrue(clean.is_dir())
+        self.assertEqual((env_file / ".env").read_text(), "only copy")
+
     @staticmethod
     def backdate(*tops):
         for top in tops:
