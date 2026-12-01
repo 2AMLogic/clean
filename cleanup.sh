@@ -136,7 +136,8 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Other stale worktrees — only if idle >$WORKTREE_AGE_DAYS days (recursive — activity"
     echo "    anywhere in the tree counts), clean, fully on a remote (unpushed commits"
     echo "    kept even with no upstream configured), and no live process"
-    echo "  • Never with a nested repository, skip-worktree/assume-unchanged files,"
+    echo "  • Never with a nested repository (a Lake or SwiftPM dependency checkout"
+    echo "    counts only when it holds local work), skip-worktree/assume-unchanged files,"
     echo "    an in-progress rebase/merge/cherry-pick/bisect or per-worktree refs"
     echo "  • Outside .loom/worktrees and .claude/worktrees, also only if every ignored"
     echo "    path is a directory that an ignore pattern matches itself, named:"
@@ -442,22 +443,41 @@ has_recent_activity_hours() {
 
 source "$SCRIPT_DIR/scripts/build-artifacts.sh"
 
+# Succeeds when relative path $1 is where a build tool clones a dependency:
+# Lake's .lake/packages/<dep> or SwiftPM's .build/checkouts/<dep>, at the top
+# of the tree or below any directory.
+dependency_checkout() {
+    local parent="${1%/*}"
+    [ "$parent" != "$1" ] || return 1
+    case "/$parent" in
+        */.lake/packages|*/.build/checkouts) return 0 ;;
+    esac
+    return 1
+}
+
 # Prints why the git repo/worktree at $1 holds work that exists nowhere else,
 # and succeeds; fails, printing nothing, when it holds none. Work is:
 # uncommitted/untracked files, commits ahead of upstream, or — when no
 # upstream is configured (the norm for agent scratch worktrees) — a HEAD that
 # no remote ref contains; and also what `git status` never shows and
 # `git worktree remove` does not refuse: a nested repository anywhere below
-# (even in an ignored directory), an index entry flagged skip-worktree or
+# (even in an ignored directory; a dependency checkout only when it holds
+# such work itself), an index entry flagged skip-worktree or
 # assume-unchanged (local edits to it are invisible; sparse checkouts are
 # therefore always kept), an in-progress rebase, am, merge, cherry-pick,
 # revert or bisect, and per-worktree refs. Any probe that fails counts as
 # work. Non-git dirs count as work so callers preserve them. Runs in a
 # subshell (pipefail stays local).
+# With $2 = dependency ($1 is a dependency checkout), a commit that a tag
+# contains also counts as being on the remote: build tools fetch every
+# upstream tag, and many (nightly and release tags) sit on no remote branch.
+# A tag someone made by hand on a local-only commit there is not protected.
 unpushed_reason() (
     set -o pipefail
     wt="$1"
     generic="uncommitted/unpushed"
+    also_on_remote=""
+    [ "${2:-}" != dependency ] || also_on_remote="--tags"
 
     if ! git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
         echo "$generic"; exit 0
@@ -465,7 +485,7 @@ unpushed_reason() (
 
     if [ -d "$wt/.git" ]; then
         # Removing a full clone also removes refs and other worktrees' metadata.
-        refs=$(git -C "$wt" rev-list -1 --all --not --remotes) || { echo "$generic"; exit 0; }
+        refs=$(git -C "$wt" rev-list -1 --all --not --remotes $also_on_remote) || { echo "$generic"; exit 0; }
         if [ -n "$refs" ] || git -C "$wt" rev-parse --verify -q refs/stash >/dev/null; then
             echo "$generic"; exit 0
         fi
@@ -475,13 +495,26 @@ unpushed_reason() (
     # A nested repository's commits live only in its own .git (a file or a
     # directory), which removal deletes with it. git status hides one inside
     # an ignored directory. The search skips our own .git, follows no
-    # symlinks and stops at the first hit; a failed search keeps.
-    if ! nested=$(cd "$wt" && /usr/bin/find . -mindepth 1 -path ./.git -prune -o -name .git -print -quit 2>/dev/null); then
-        echo "could not search for nested repositories"; exit 0
+    # symlinks and visits every nested .git; a failed search keeps.
+    # A dependency checkout a build tool cloned (dependency_checkout) keeps
+    # its host only when it holds such work itself: this same function judges
+    # it. Any other nested repository always keeps its host. Stopping at the
+    # first reason ends find early, so a reason outranks the pipeline status.
+    if ! nested_reason=$(cd "$wt" && /usr/bin/find . -mindepth 1 -path ./.git -prune -o -name .git -prune -print0 2>/dev/null \
+            | while IFS= read -r -d '' nested; do
+                  nested=${nested#./}
+                  nested=${nested%/.git}
+                  if ! dependency_checkout "$nested"; then
+                      echo "nested repository: $nested"; break
+                  fi
+                  if reason=$(unpushed_reason "$PWD/$nested" dependency < /dev/null); then
+                      echo "nested repository: $nested ($reason)"; break
+                  fi
+              done); then
+        nested_reason=${nested_reason:-could not search for nested repositories}
     fi
-    if [ -n "$nested" ]; then
-        nested=${nested#./}
-        echo "nested repository: ${nested%/.git}"; exit 0
+    if [ -n "$nested_reason" ]; then
+        echo "$nested_reason"; exit 0
     fi
     if ! changes=$(git -C "$wt" status --porcelain --untracked-files=all) || [ -n "$changes" ]; then
         echo "$generic"; exit 0
@@ -519,6 +552,9 @@ unpushed_reason() (
         # No upstream (a detached HEAD has none): HEAD must be reachable from
         # SOME remote ref, else the commits only exist locally.
         on_remote=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null | head -1) || true
+        if [ -z "$on_remote" ] && [ -n "$also_on_remote" ]; then
+            on_remote=$(git -C "$wt" tag --contains HEAD 2>/dev/null | head -1) || true
+        fi
         if [ -z "$on_remote" ]; then
             echo "$generic: HEAD $(git -C "$wt" rev-parse --short HEAD 2>/dev/null) is on no remote"; exit 0
         fi
