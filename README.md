@@ -97,12 +97,13 @@ List the logs from newest to oldest with `ls -1r ~/.clean/logs/run-*.log`.
 The script auto-detects your project directory by checking (in order):
 
 1. `CLEAN_PROJECT_DIR` environment variable
-2. `~/GitHub`
-3. `~/Projects`
-4. `~/repos`
-5. `~/src`
+2. `workspace.dirs` in the [config file](#config-file) (every listed directory)
+3. `~/GitHub`
+4. `~/Projects`
+5. `~/repos`
+6. `~/src`
 
-Override with:
+Auto-detection uses only the first of the last four that exists. Override with:
 ```bash
 CLEAN_PROJECT_DIR=~/code clean
 ```
@@ -150,6 +151,64 @@ directory). Each run lists the runtime projects it found and why, under
 
 Tests: `/bin/bash tests/test-runtime-projects.sh` (hermetic: throwaway `HOME` and
 project dir).
+
+### Config file
+
+The same settings, and several workspace directories, can live in an optional
+TOML file, read on every run:
+
+```toml
+# ${XDG_CONFIG_HOME:-~/.config}/clean/config.toml
+[workspace]
+dirs = ["~/code", "/Volumes/Work/code"]   # each directory's children are projects
+keep_projects = ["notes"]                 # never clean these projects' artifacts
+
+[thresholds]
+venv_days = 7
+pycache_days = 14
+target_days = 7
+node_modules_days = 7
+worktree_days = 14
+lake_days = 7
+tmp_clone_hours = 1
+```
+
+| Key | Environment variable | Default |
+|---|---|---|
+| `workspace.dirs` | `CLEAN_PROJECT_DIR` (one directory) | first of `~/GitHub`, `~/Projects`, `~/repos`, `~/src` |
+| `workspace.keep_projects` | `CLEAN_KEEP_PROJECTS` | none |
+| `thresholds.venv_days` | `CLEAN_VENV_AGE_DAYS` | `7` |
+| `thresholds.pycache_days` | `CLEAN_PYCACHE_AGE_DAYS` | `14` |
+| `thresholds.target_days` | `CLEAN_TARGET_AGE_DAYS` | `7` |
+| `thresholds.node_modules_days` | `CLEAN_NODE_MODULES_AGE_DAYS` | `7` |
+| `thresholds.worktree_days` | `CLEAN_WORKTREE_AGE_DAYS` | `14` |
+| `thresholds.lake_days` | `CLEAN_LAKE_AGE_DAYS` | `7` |
+| `thresholds.tmp_clone_hours` | `CLEAN_TMP_AGE_HOURS` | `1` |
+
+- **Location**: `--config FILE` beats `CLEAN_CONFIG=FILE`, which beats
+  `${XDG_CONFIG_HOME:-~/.config}/clean/config.toml`. A missing default file is
+  fine; a missing `--config` or `CLEAN_CONFIG` file is an error.
+- **Precedence** per setting: flag > environment > config file > default.
+  `--project` and `CLEAN_PROJECTS` beat `CLEAN_PROJECT_DIR`, which beats
+  `workspace.dirs`. `CLEAN_KEEP_PROJECTS` replaces `keep_projects` rather than
+  adding to it. An empty environment variable counts as unset.
+- **Validation**: unknown tables or keys, wrong types (`venv_days = "7"`),
+  thresholds outside 1–99999, and TOML syntax errors stop the run before
+  anything is cleaned, naming the file and key. A key that only a newer version
+  of `clean` knows is an error too, never silently ignored. `workspace.dirs`
+  entries must be absolute or start with `~/`, must exist, and must not be `/`,
+  your home directory or one of its ancestors, a volume root, a system
+  directory, `~/Library`, `~/Documents` and similar folders, or this checkout.
+  Paths are taken literally: `$VAR` and `~user` are not expanded.
+- **TOML reader**: Python 3.11's `tomllib`, else `tomli`, else the copy inside
+  pip that ships with the macOS developer tools' Python 3.9. If a config file
+  exists and none of them is available, the run stops with an error.
+- `clean --show-config` prints every setting, its effective value and where it
+  came from (`default`, `file`, `env` or `flag`), then exits.
+
+Without a config file the file reader is never run and nothing changes.
+
+Tests: `/bin/bash tests/test-config.sh` and `python3 -B tests/test-config.py`.
 
 ## Project activity, Lean, and shared Cargo builds
 
@@ -234,6 +293,14 @@ Set `CLEAN_LOW_DISK_GIB` (default 30) before installation to change the warning
 threshold shared by the schedule and Docker report. Reinstall to update the
 interval or captured cleanup settings. Scheduling and system diagnostics
 require Python 3.
+
+Scheduled runs read the same [config file](#config-file) as interactive runs,
+at run time, so edits apply without reinstalling. `CLEAN_CONFIG` and
+`XDG_CONFIG_HOME` are captured at installation (as absolute paths), and an
+invalid config file fails the installation. Threshold variables set at
+installation are baked into the job and override the file, and
+`clean --show-config` in a terminal does not see them; prefer the config
+file for scheduled settings.
 
 ## Scratch directories and package caches
 

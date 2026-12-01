@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+from config import resolve as resolve_config
 from system_report import disk_floor, human
 
 LABEL = "io.github.2amlogic.clean"
@@ -38,21 +39,23 @@ def installed(domain):
     return launchctl("print", domain + "/" + LABEL, check=False).returncode == 0
 
 
-def install(plist, log, domain, interval):
-    disk_floor()  # Validate the floor before installing the job.
-    log.parent.mkdir(parents=True, exist_ok=True)
-    paths = [p for p in os.get_exec_path() if os.path.isabs(p)]
+def job_environment(environ):
+    """The environment baked into the LaunchAgent. Config file values are not
+    copied: the job re-reads the file at run time, so later edits apply."""
+    paths = [p for p in os.get_exec_path(environ) if os.path.isabs(p)]
     paths += ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/opt/homebrew/bin", "/usr/local/bin"]
-    env = {k: v for k, v in os.environ.items() if k in (
+    env = {k: v for k, v in environ.items() if k in (
         "CLEAN_LOW_DISK_GIB", "CLEAN_PROJECT_DIR", "CLEAN_PROJECTS", "CLEAN_KEEP_PROJECTS",
         "CLEAN_SCRATCH_ROOTS", "CLEAN_SCRATCH_PATTERN", "CLEAN_DOCKER_SEARCH_ROOTS",
-        "CLEAN_SCCACHE_MIN_MIB", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_HOME",
+        "CLEAN_SCCACHE_MIN_MIB", "CLEAN_CONFIG", "XDG_CONFIG_HOME",
+        "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_HOME",
         "SCCACHE_DIR", "GOCACHE",
         "GOENV", "ELAN_HOME", "RUSTUP_HOME", "npm_config_cache", "NPM_CONFIG_CACHE"
     ) or (k.startswith("CLEAN_") and k.endswith(("_DAYS", "_HOURS")))}
     # launchd normally starts jobs from /. Preserve the meaning of workspace
     # paths that were relative to the directory where install was invoked.
-    for key in ("CLEAN_PROJECT_DIR", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_HOME",
+    for key in ("CLEAN_PROJECT_DIR", "CLEAN_CONFIG", "XDG_CONFIG_HOME",
+                "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_HOME",
                 "SCCACHE_DIR", "GOCACHE", "GOENV", "ELAN_HOME", "RUSTUP_HOME", "npm_config_cache",
                 "NPM_CONFIG_CACHE"):
         if env.get(key) and not (key in ("GOENV", "GOCACHE") and env[key] == "off"):
@@ -62,6 +65,15 @@ def install(plist, log, domain, interval):
             os.path.abspath(p) if p else "" for p in env["CLEAN_PROJECTS"].split(os.pathsep))
     env.update(PATH=os.pathsep.join(dict.fromkeys(paths)), GH_PROMPT_DISABLED="1",
                GIT_TERMINAL_PROMPT="0", HOMEBREW_NO_AUTO_UPDATE="1")
+    return env
+
+
+def install(plist, log, domain, interval):
+    disk_floor()  # Validate the floor before installing the job.
+    env = job_environment(os.environ)
+    # Validate the config file the job will read, now rather than at 3 a.m.
+    resolve_config({**env, "HOME": str(Path.home())})
+    log.parent.mkdir(parents=True, exist_ok=True)
     desired = plistlib.dumps({
         "Label": LABEL, "ProgramArguments": [str(SCRIPT), "schedule", "run"],
         "StartInterval": interval * 3600, "StandardOutPath": str(log),

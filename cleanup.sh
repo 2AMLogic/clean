@@ -65,6 +65,7 @@ EXPLICIT_PROJECTS=false
 PROJECTS=()
 ACTIVE_WORKTREES=""
 PHASE=""
+CONFIG_FLAG=""
 
 # The recorder forwards both streams and returns the cleanup command's status.
 # A scheduled run keeps the same recorder around the scheduler and its cleanup.
@@ -140,10 +141,20 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  --system-only | --projects-only | --worktrees-only    Select one phase"
     echo "  --project DIR      Select a workspace (repeatable, or set CLEAN_PROJECTS)"
     echo "  --json             Write a JSON summary to stdout and progress to stderr"
+    echo "  --config FILE      Read settings from FILE instead of the default config file"
+    echo "  --show-config      Print every setting, its value and its source, then exit"
+    echo ""
+    echo "Config file (optional): \${XDG_CONFIG_HOME:-~/.config}/clean/config.toml"
+    echo "  [workspace]   dirs = [\"~/code\"], keep_projects = [\"name\"]"
+    echo "  [thresholds]  venv_days, pycache_days, target_days, node_modules_days,"
+    echo "                worktree_days, lake_days, tmp_clone_hours"
+    echo "  Precedence: flag > environment > config file > built-in default."
+    echo "  Unknown keys, wrong types and unsafe workspace dirs are errors."
     echo ""
     echo "Environment:"
-    echo "  CLEAN_PROJECT_DIR  Override project directory (default: auto-detect"
-    echo "                     ~/GitHub, ~/Projects, ~/repos, ~/src)"
+    echo "  CLEAN_CONFIG       Config file path (same as --config)"
+    echo "  CLEAN_PROJECT_DIR  Override project directory (default: workspace.dirs,"
+    echo "                     else auto-detect ~/GitHub, ~/Projects, ~/repos, ~/src)"
     echo "  CLEAN_KEEP_PROJECTS  Colon-separated project names whose artifacts"
     echo "                     are never cleaned (e.g. squad:my-mcp-server)"
     echo ""
@@ -155,14 +166,31 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     exit 0
 fi
 
+# --show-config only reads settings: no run log, no macOS check, no cleanup.
+show_config=false
+for arg in "$@"; do
+    [ "$arg" != --show-config ] || show_config=true
+done
+if [ "$show_config" = true ]; then
+    show_args=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --show-config) ;;
+            --config)
+                [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "clean: --config requires a file" >&2; exit 2; }
+                show_args=(--config "$2"); shift ;;
+            *) echo "clean: --show-config accepts only --config FILE" >&2; exit 2 ;;
+        esac
+        shift
+    done
+    exec python3 -I -B "$SCRIPT_DIR/scripts/config.py" show ${show_args[@]+"${show_args[@]}"}
+fi
+
 with_run_log "$@"
 unset _CLEAN_RECORDING
 die() { echo "clean: $*" >&2; exit 2; }
 
 [ "$(uname -s)" = Darwin ] || die "cleanup requires macOS; no cleanup phases were run"
-for value in "$VENV_AGE_DAYS" "$TMP_AGE_HOURS" "$PYCACHE_AGE_DAYS" "$TARGET_AGE_DAYS" "$NODE_MODULES_AGE_DAYS" "$WORKTREE_AGE_DAYS" "$LAKE_AGE_DAYS"; do
-    [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || die "age thresholds must be positive decimal integers (1–99999)"
-done
 
 add_project() {
     local path existing
@@ -187,6 +215,9 @@ while [ "$#" -gt 0 ]; do
         --project)
             [ "$#" -ge 2 ] || die "--project requires a directory"
             EXPLICIT_PROJECTS=true; add_project "$2"; shift ;;
+        --config)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die "--config requires a file"
+            CONFIG_FLAG=$2; shift ;;
         --system-only|--projects-only|--worktrees-only)
             [ -z "$PHASE" ] || [ "$PHASE" = "$1" ] || die "select only one cleanup phase"
             PHASE=$1 ;;
@@ -200,12 +231,50 @@ case "$PHASE" in
     --worktrees-only) RUN_SYSTEM=false; RUN_PROJECTS=false ;;
 esac
 
+# Optional config file. Without one (and without --config / CLEAN_CONFIG) the
+# loader never runs and the environment/defaults above apply unchanged.
+# scripts/config.py resolves flag > env > file > default and validates the
+# file; any error aborts here, before anything is cleaned.
+PROJECT_DIRS=()
+[ -z "$PROJECT_DIR" ] || PROJECT_DIRS=("$PROJECT_DIR")
+KEEP_PROJECTS=${CLEAN_KEEP_PROJECTS:-}
+KEEP_REASON=CLEAN_KEEP_PROJECTS
+if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
+    || [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ] \
+    || [ -L "${XDG_CONFIG_HOME:-$HOME/.config}/clean/config.toml" ]; then
+    cfg=$(python3 -I -B "$SCRIPT_DIR/scripts/config.py" load ${CONFIG_FLAG:+--config "$CONFIG_FLAG"}) || exit 2
+    PROJECT_DIRS=()
+    KEEP_PROJECTS=""
+    while IFS=$'\t' read -r key source value; do
+        case "$key" in
+            "") ;;
+            WORKSPACE_DIR) PROJECT_DIRS+=("$value") ;;
+            KEEP_PROJECT)
+                KEEP_PROJECTS="${KEEP_PROJECTS:+$KEEP_PROJECTS:}$value"
+                [ "$source" = env ] || KEEP_REASON=workspace.keep_projects ;;
+            VENV_AGE_DAYS) VENV_AGE_DAYS=$value ;;
+            PYCACHE_AGE_DAYS) PYCACHE_AGE_DAYS=$value ;;
+            TARGET_AGE_DAYS) TARGET_AGE_DAYS=$value ;;
+            NODE_MODULES_AGE_DAYS) NODE_MODULES_AGE_DAYS=$value ;;
+            WORKTREE_AGE_DAYS) WORKTREE_AGE_DAYS=$value ;;
+            LAKE_AGE_DAYS) LAKE_AGE_DAYS=$value ;;
+            TMP_AGE_HOURS) TMP_AGE_HOURS=$value ;;
+            *) die "internal error: unexpected config key '$key'" ;;
+        esac
+    done <<< "$cfg"
+fi
+for value in "$VENV_AGE_DAYS" "$TMP_AGE_HOURS" "$PYCACHE_AGE_DAYS" "$TARGET_AGE_DAYS" "$NODE_MODULES_AGE_DAYS" "$WORKTREE_AGE_DAYS" "$LAKE_AGE_DAYS"; do
+    [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || die "age thresholds must be positive decimal integers (1–99999)"
+done
+
 if [ "$EXPLICIT_PROJECTS" = false ]; then
-    if [ -n "$PROJECT_DIR" ]; then
-        [ -d "$PROJECT_DIR" ] || die "invalid CLEAN_PROJECT_DIR '$PROJECT_DIR'"
-        for project in "$PROJECT_DIR"/*; do
-            [ -d "$project" ] && [ ! -L "$project" ] || continue
-            add_project "$project"
+    if [ "${#PROJECT_DIRS[@]}" -gt 0 ]; then
+        for PROJECT_DIR in "${PROJECT_DIRS[@]}"; do
+            [ -d "$PROJECT_DIR" ] || die "invalid CLEAN_PROJECT_DIR '$PROJECT_DIR'"
+            for project in "$PROJECT_DIR"/*; do
+                [ -d "$project" ] && [ ! -L "$project" ] || continue
+                add_project "$project"
+            done
         done
     elif [ -n "$PHASE" ] && [ "$RUN_SYSTEM" = false ]; then
         die "select a workspace with --project or CLEAN_PROJECT_DIR"
@@ -619,10 +688,10 @@ PYLINKS
             fi
         done
     done
-    # Explicit keeps: CLEAN_KEEP_PROJECTS=name1:name2
+    # Explicit keeps: CLEAN_KEEP_PROJECTS=name1:name2 or workspace.keep_projects
     for proj in "${PROJECTS[@]}"; do
-        case ":${CLEAN_KEEP_PROJECTS:-}:" in
-            *":${proj##*/}:"*) candidates+="CLEAN_KEEP_PROJECTS"$'\t'"$proj"$'\n' ;;
+        case ":${KEEP_PROJECTS-${CLEAN_KEEP_PROJECTS:-}}:" in
+            *":${proj##*/}:"*) candidates+="${KEEP_REASON:-CLEAN_KEEP_PROJECTS}"$'\t'"$proj"$'\n' ;;
         esac
     done
     local why path

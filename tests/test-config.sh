@@ -1,0 +1,204 @@
+#!/bin/bash
+# test-config.sh — end-to-end checks of the optional config file.
+#
+#   /bin/bash tests/test-config.sh
+#
+# Hermetic: every run gets a throwaway HOME, TMPDIR and workspace, an empty
+# environment (env -i) and a PATH whose brew always fails, so the user's real
+# config, Docker, npm and gh are never consulted. Only --check runs, except the
+# invalid-config cases, which must abort before anything is touched.
+set -u
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+script="$root/cleanup.sh"
+golden="$root/tests/golden"
+FAILS=0
+F=$(mktemp -d)
+F=$(cd "$F" && pwd -P)
+trap 'rm -rf "$F"' EXIT
+
+ok() { echo "ok    $1"; }
+bad() { echo "FAIL  $1"; FAILS=$((FAILS + 1)); }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+
+mkdir -p "$F/home" "$F/tmp" "$F/bin" "$F/projects/example" "$F/with space/spaced" \
+    "$F/home/code/tilde" "$F/aged/app" "$F/notadir"
+printf '#!/bin/sh\nexit 1\n' > "$F/bin/brew"
+chmod +x "$F/bin/brew"
+pyc="$F/projects/example/stale file.pyc"
+dd if=/dev/zero of="$pyc" bs=1024 count=16 2>/dev/null
+touch -t 200001010000 "$pyc"
+for p in "$F/with space/spaced" "$F/home/code/tilde"; do
+    : > "$p/old.pyc"; touch -t 200001010000 "$p/old.pyc"
+done
+# A .pyc two days old: kept by the 14-day default, removable at 1 day.
+young="$F/aged/app/young.pyc"
+: > "$young"
+touch -t "$(date -v-2d +%Y%m%d%H%M)" "$young"
+cp -Rp "$F/projects" "$F/before"
+: > "$F/empty.toml"
+: > "$F/notafile"
+
+# run [VAR=value ...] -- ARGS: cleanup.sh in an empty environment.
+run() {
+    local vars=()
+    while [ "$1" != -- ]; do vars+=("$1"); shift; done
+    shift
+    env -i HOME="$F/home" TMPDIR="$F/tmp/" PATH="$F/bin:/usr/bin:/bin" \
+        ${vars[@]+"${vars[@]}"} /bin/bash "${RUN_SCRIPT:-$script}" "$@"
+}
+normalize() {
+    LC_ALL=C sed -e "s|$F|<FIXTURE>|g" -e 's|^clean [0-9][0-9.]*  |clean <VERSION>  |' \
+        -e 's|Available: .*|Available: <DISK>|'
+}
+config() { printf '%b' "$2" > "$F/$1.toml"; }
+WS="CLEAN_PROJECT_DIR=$F/projects"
+
+# 6. Golden: no config, an empty config, and a tree without config.py.
+run "$WS" -- --projects-only --check --aggressive 2>&1 | normalize > "$F/text"
+run "$WS" -- --projects-only --check --aggressive --json 2>/dev/null | normalize > "$F/json"
+check "no config: text output matches golden" 'diff "$golden/check-projects-only.txt" "$F/text"'
+check "no config: --json output matches golden" 'diff "$golden/check-projects-only.json" "$F/json"'
+run "$WS" "CLEAN_CONFIG=$F/empty.toml" -- --projects-only --check --aggressive 2>&1 | normalize > "$F/text"
+check "empty CLEAN_CONFIG file: same text output" 'diff "$golden/check-projects-only.txt" "$F/text"'
+run "$WS" -- --projects-only --check --aggressive --config "$F/empty.toml" --json 2>/dev/null | normalize > "$F/json"
+check "empty --config file: same --json output" 'diff "$golden/check-projects-only.json" "$F/json"'
+mkdir -p "$F/home/.config/clean"
+: > "$F/home/.config/clean/config.toml"
+run "$WS" -- --projects-only --check --aggressive 2>&1 | normalize > "$F/text"
+check "empty default config file: same text output" 'diff "$golden/check-projects-only.txt" "$F/text"'
+rm -r "$F/home/.config"
+mkdir "$F/copy"
+cp -Rp "$root/cleanup.sh" "$root/scripts" "$F/copy/"
+rm "$F/copy/scripts/config.py"
+RUN_SCRIPT="$F/copy/cleanup.sh" run "$WS" -- --projects-only --check --aggressive 2>&1 \
+    | normalize > "$F/text"
+check "no config and no config.py: same text output" 'diff "$golden/check-projects-only.txt" "$F/text"'
+RUN_SCRIPT="$F/copy/cleanup.sh" run "$WS" -- --projects-only --check --aggressive --json 2>/dev/null \
+    | normalize > "$F/json"
+check "no config and no config.py: same --json output" 'diff "$golden/check-projects-only.json" "$F/json"'
+check "fixture untouched" 'diff -r "$F/before" "$F/projects"'
+
+# 7. Several workspace dirs, including one with a space and a ~/ entry.
+config multi "[workspace]\ndirs = [\"$F/with space\", \"~/code\"]\n"
+out=$(run "CLEAN_CONFIG=$F/multi.toml" -- --projects-only --check 2>&1)
+check "workspace.dirs scans a dir with a space" '[[ "$out" == *"$F/with space/spaced/old.pyc"* ]]'
+check "workspace.dirs scans a ~/ dir" '[[ "$out" == *"$F/home/code/tilde/old.pyc"* ]]'
+check "workspace.dirs: two workspaces" '[[ "$out" == *"(2 workspaces)"* ]]'
+out=$(run "CLEAN_CONFIG=$F/multi.toml" "$WS" -- --projects-only --check 2>&1)
+check "CLEAN_PROJECT_DIR beats workspace.dirs" \
+    '[[ "$out" == *"$pyc"* && "$out" != *"spaced"* && "$out" != *"tilde"* ]]'
+out=$(run "CLEAN_CONFIG=$F/multi.toml" "$WS" -- --show-config 2>&1)
+check "--show-config reports env for CLEAN_PROJECT_DIR" \
+    '[[ "$out" == *"workspace.dirs = [\"$F/projects\"]  (env: CLEAN_PROJECT_DIR)"* ]]'
+out=$(run "CLEAN_CONFIG=$F/multi.toml" -- --project "$F/projects" --projects-only --check 2>&1)
+check "--project beats workspace.dirs" '[[ "$out" == *"$pyc"* && "$out" != *"spaced"* ]]'
+out=$(run "CLEAN_CONFIG=$F/multi.toml" "CLEAN_PROJECTS=$F/projects" -- --projects-only --check 2>&1)
+check "CLEAN_PROJECTS beats workspace.dirs" '[[ "$out" == *"$pyc"* && "$out" != *"spaced"* ]]'
+out=$(run "CLEAN_CONFIG=$F/multi.toml" "CLEAN_PROJECT_DIR=" -- --projects-only --check 2>&1)
+check "empty CLEAN_PROJECT_DIR falls through to the file" '[[ "$out" == *"spaced"* ]]'
+
+# 8. A threshold from the file, overridden by its environment variable.
+AGED="CLEAN_PROJECT_DIR=$F/aged"
+gone="[stray .pyc] $young"
+out=$(run "$AGED" -- --projects-only --check 2>&1)
+check "default pycache threshold keeps a 2-day-old .pyc" '[[ "$out" != *"$gone"* && "$out" == *"$young"* ]]'
+config pycache "[thresholds]\npycache_days = 1\n"
+out=$(run "$AGED" "CLEAN_CONFIG=$F/pycache.toml" -- --projects-only --check 2>&1)
+check "thresholds.pycache_days = 1 makes it removable" '[[ "$out" == *"$gone"* ]]'
+out=$(run "$AGED" "CLEAN_CONFIG=$F/pycache.toml" CLEAN_PYCACHE_AGE_DAYS=30 -- --projects-only --check 2>&1)
+check "CLEAN_PYCACHE_AGE_DAYS beats the file" '[[ "$out" != *"$gone"* && "$out" == *"$young"* ]]'
+out=$(run "$AGED" "CLEAN_CONFIG=$F/pycache.toml" CLEAN_PYCACHE_AGE_DAYS= -- --projects-only --check 2>&1)
+check "empty CLEAN_PYCACHE_AGE_DAYS falls through to the file" '[[ "$out" == *"$gone"* ]]'
+out=$(run "$AGED" -- --projects-only --check --config "$F/pycache.toml" 2>&1)
+check "--config FILE is read" '[[ "$out" == *"$gone"* ]]'
+out=$(run "$AGED" "CLEAN_CONFIG=$F/pycache.toml" CLEAN_PYCACHE_AGE_DAYS=abc -- --projects-only --check 2>&1)
+check "invalid env threshold keeps the existing message" \
+    '[[ "$out" == *"clean: age thresholds must be positive decimal integers (1–99999)"* ]]'
+
+# keep_projects: file names a project; CLEAN_KEEP_PROJECTS replaces the list.
+config keep "[workspace]\nkeep_projects = [\"example\"]\n"
+out=$(run "$WS" "CLEAN_CONFIG=$F/keep.toml" -- --projects-only --check 2>&1)
+check "workspace.keep_projects protects the project" \
+    '[[ "$out" == *"$F/projects/example"*"workspace.keep_projects"* ]]'
+out=$(run "$WS" "CLEAN_CONFIG=$F/keep.toml" CLEAN_KEEP_PROJECTS=other -- --projects-only --check 2>&1)
+check "CLEAN_KEEP_PROJECTS replaces workspace.keep_projects" \
+    '[[ "$out" != *"workspace.keep_projects"* && "$out" == *"(none found)"* ]]'
+
+# 9. Invalid configs abort before any cleanup, even outside --check.
+invalid() {  # invalid NAME CONTENT EXPECTED [extra args]
+    local name=$1 content=$2 want=$3 status
+    shift 3
+    config "$name" "$content"
+    rm -rf "$F/tmp" "$F/home/.clean"
+    mkdir -p "$F/tmp"
+    out=$(run "$WS" "CLEAN_CONFIG=$F/$name.toml" -- --projects-only "$@" 2>&1)
+    status=$?
+    if [ "$status" = 2 ] && [[ "$out" == *"clean: $F/$name.toml: "*"$want"* ]] \
+        && [[ "$out" != *"Would remove"* && "$out" != *"Removing"* ]] \
+        && [ -z "$(ls -A "$F/tmp")" ] && diff -r "$F/before" "$F/projects" >/dev/null; then
+        ok "invalid config aborts: $name"
+    else
+        bad "invalid config aborts: $name (exit $status) $out"
+    fi
+}
+invalid unknown_key "[thresholds]\nvenv_day = 3\n" "unknown key 'thresholds.venv_day' (did you mean 'venv_days'?)"
+invalid unknown_key_run "[thresholds]\nvenv_day = 3\n" "unknown key 'thresholds.venv_day'"
+invalid unknown_key_check "[thresholds]\nvenv_day = 3\n" "unknown key" --check
+invalid unknown_table "[protect]\npaths = []\n" "unknown table 'protect'"
+invalid wrong_table "[workspace]\nvenv_days = 3\n" "(it belongs in [thresholds])"
+invalid string_int "[thresholds]\nvenv_days = \"7\"\n" "thresholds.venv_days must be an integer"
+invalid bool_int "[thresholds]\nvenv_days = true\n" "thresholds.venv_days must be an integer"
+invalid float_int "[thresholds]\nvenv_days = 7.0\n" "thresholds.venv_days must be an integer"
+invalid range_int "[thresholds]\ntmp_clone_hours = 100000\n" "thresholds.tmp_clone_hours must be from 1 to 99999"
+invalid zero_int "[thresholds]\nlake_days = 0\n" "thresholds.lake_days must be from 1 to 99999"
+invalid syntax "[thresholds\n" "invalid TOML"
+invalid not_list "[workspace]\ndirs = \"$F/projects\"\n" "workspace.dirs must be a list"
+invalid not_string "[workspace]\nkeep_projects = [1]\n" "workspace.keep_projects must contain only strings"
+invalid relative "[workspace]\ndirs = [\"projects\"]\n" "must be absolute or start with ~/"
+invalid missing_dir "[workspace]\ndirs = [\"$F/nope\"]\n" "does not exist"
+invalid file_dir "[workspace]\ndirs = [\"$F/notafile\"]\n" "is not a directory"
+invalid tilde_user "[workspace]\ndirs = [\"~root/x\"]\n" "~user paths are not supported"
+invalid control "[workspace]\ndirs = [\"$F/a\\\\tb\"]\n" "contains a control character"
+invalid keep_slash "[workspace]\nkeep_projects = [\"a/b\"]\n" "must be a bare project name"
+invalid fs_root "[workspace]\ndirs = [\"/\"]\n" "the filesystem root"
+invalid home "[workspace]\ndirs = [\"~\"]\n" "your home directory"
+invalid home_ancestor "[workspace]\ndirs = [\"$F\"]\n" "an ancestor of your home directory"
+invalid volumes "[workspace]\ndirs = [\"/Volumes\"]\n" "/Volumes"
+invalid checkout "[workspace]\ndirs = [\"$root\"]\n" "clean's own checkout"
+ln -s "$F/home" "$F/homelink"
+invalid home_symlink "[workspace]\ndirs = [\"$F/homelink\"]\n" "your home directory"
+
+out=$(run "$WS" "CLEAN_CONFIG=$F/missing.toml" -- --projects-only --check 2>&1); status=$?
+check "missing CLEAN_CONFIG file is an error" \
+    '[ "$status" = 2 ] && [[ "$out" == *"clean: $F/missing.toml: config file does not exist"* ]]'
+out=$(run "$WS" -- --projects-only --check --config "$F/missing.toml" 2>&1); status=$?
+check "missing --config file is an error" \
+    '[ "$status" = 2 ] && [[ "$out" == *"clean: $F/missing.toml: config file does not exist"* ]]'
+out=$(run "$WS" "XDG_CONFIG_HOME=$F/xdg" -- --projects-only --check 2>&1); status=$?
+check "missing default config file is not an error" '[ "$status" = 0 ]'
+mkdir -p "$F/xdg/clean"
+printf '[thresholds]\nvenv_day = 3\n' > "$F/xdg/clean/config.toml"
+out=$(run "$WS" "XDG_CONFIG_HOME=$F/xdg" -- --projects-only --check 2>&1); status=$?
+check "invalid default config file (XDG_CONFIG_HOME) is an error" \
+    '[ "$status" = 2 ] && [[ "$out" == *"$F/xdg/clean/config.toml: unknown key"* ]]'
+check "fixture untouched after the invalid configs" 'diff -r "$F/before" "$F/projects"'
+
+# 10. --show-config needs no project, gh or cleanup, and validates the file.
+mkdir "$F/bare"
+out=$(env -i HOME="$F/bare" PATH=/usr/bin:/bin /bin/bash "$script" --show-config 2>&1); status=$?
+check "--show-config without config or projects exits 0" \
+    '[ "$status" = 0 ] && [[ "$out" == *"config file = none  (default)"* ]] && [[ "$out" == *"thresholds.venv_days = 7  (default)"* ]]'
+out=$(run -- --show-config --config "$F/pycache.toml" 2>&1); status=$?
+check "--show-config reports file and flag sources" \
+    '[ "$status" = 0 ] && [[ "$out" == *"thresholds.pycache_days = 1  (file)"* ]] && [[ "$out" == *"$F/pycache.toml  (flag)"* ]]'
+out=$(run "CLEAN_CONFIG=$F/unknown_key.toml" -- --show-config 2>&1); status=$?
+check "--show-config exits 2 on an invalid file" '[ "$status" = 2 ] && [[ "$out" == *"unknown key"* ]]'
+out=$(run -- --show-config --check 2>&1); status=$?
+check "--show-config rejects cleanup options" '[ "$status" = 2 ]'
+out=$(run -- schedule status --config "$F/pycache.toml" 2>&1); status=$?
+check "clean schedule rejects --config" '[ "$status" != 0 ]'
+check "--help documents the config file" \
+    '/bin/bash "$script" --help | grep -q "clean/config.toml"'
+
+if [ "$FAILS" -gt 0 ]; then echo "$FAILS failure(s)"; exit 1; fi
+echo "all config tests passed"

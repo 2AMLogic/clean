@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/config.py and the schedule's config pass-through.
+
+Fixtures only: a temporary HOME and workspace; the user's real config, launchd
+and every cleanup phase are never touched. Runs on any host:
+
+    python3 -B tests/test-config.py
+"""
+import contextlib
+import io
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import config
+import schedule
+
+
+def values(records, key):
+    return [(source, value) for k, source, value in records if k == key]
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name).resolve()
+        self.home = self.temp / "home"
+        self.home.mkdir()
+        self.ws = self.temp / "work space"
+        (self.ws / "proj").mkdir(parents=True)
+        self.file = self.temp / "config.toml"
+        self.env = {"HOME": str(self.home)}
+
+    def write(self, text):
+        self.file.write_text(text, encoding="utf-8")
+        return str(self.file)
+
+    def run_main(self, *argv, env=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = config.main(list(argv), self.env if env is None else env)
+        return status, out.getvalue(), err.getvalue()
+
+    def load(self, text=None, env=None):
+        env = dict(self.env, **(env or {}))
+        if text is not None:
+            env["CLEAN_CONFIG"] = self.write(text)
+        status, out, err = self.run_main("load", env=env)
+        self.assertEqual(status, 0, err)
+        return [line.split("\t") for line in out.splitlines()]
+
+    def fails(self, text, message, env=None):
+        env = dict(self.env, CLEAN_CONFIG=self.write(text), **(env or {}))
+        status, out, err = self.run_main("check", env=env)
+        self.assertEqual(status, 2, f"{text!r} was accepted")
+        self.assertEqual(out, "")
+        self.assertIn(f"clean: {self.file}: ", err)
+        self.assertIn(message, err)
+
+    def test_validation_errors(self):
+        ws = str(self.ws)
+        afile = self.temp / "afile"
+        afile.write_text("")
+        cases = [
+            ("[nope]\n", "unknown table 'nope'"),
+            ("[thresholds]\nvenv_day = 3\n", "unknown key 'thresholds.venv_day' (did you mean 'venv_days'?)"),
+            ("[workspace]\nvenv_days = 3\n", "unknown key 'workspace.venv_days' (it belongs in [thresholds])"),
+            ("[protect]\npaths = []\n", "unknown table 'protect'"),
+            ("[worktrees]\nmanaged_roots = []\n", "unknown table 'worktrees'"),
+            ("venv_days = 3\n", "unknown key 'venv_days'"),
+            ("workspace = 3\n", "'workspace' must be a table"),
+            ('[thresholds]\nvenv_days = "7"\n', "thresholds.venv_days must be an integer"),
+            ("[thresholds]\nvenv_days = true\n", "thresholds.venv_days must be an integer"),
+            ("[thresholds]\nvenv_days = 7.0\n", "thresholds.venv_days must be an integer"),
+            ("[thresholds]\nvenv_days = 0\n", "thresholds.venv_days must be from 1 to 99999"),
+            ("[thresholds]\nvenv_days = -1\n", "thresholds.venv_days must be from 1 to 99999"),
+            ("[thresholds]\nworktree_days = 100000\n", "must be from 1 to 99999"),
+            ("[thresholds\n", "invalid TOML"),
+            ("[thresholds]\nvenv_days = 1\nvenv_days = 2\n", "invalid TOML"),
+            (f'[workspace]\ndirs = "{ws}"\n', "workspace.dirs must be a list"),
+            ("[workspace]\ndirs = [1]\n", "workspace.dirs must contain only strings"),
+            ("[workspace]\ndirs = []\n", "workspace.dirs must not be empty"),
+            ('[workspace]\ndirs = [""]\n', "must not contain an empty string"),
+            ('[workspace]\ndirs = ["work space"]\n', "must be absolute or start with ~/"),
+            ('[workspace]\ndirs = ["$HOME/x"]\n', "must be absolute or start with ~/"),
+            ('[workspace]\ndirs = ["~root/x"]\n', "~user paths are not supported"),
+            (f'[workspace]\ndirs = ["{ws}/missing"]\n', "does not exist"),
+            (f'[workspace]\ndirs = ["{afile}"]\n', "is not a directory"),
+            (f'[workspace]\ndirs = ["{ws}\\n"]\n', "contains a control character"),
+            (f'[workspace]\ndirs = ["{ws}\\u007f"]\n', "contains a control character"),
+            ('[workspace]\nkeep_projects = "a"\n', "workspace.keep_projects must be a list"),
+            ('[workspace]\nkeep_projects = [true]\n', "must contain only strings"),
+            ('[workspace]\nkeep_projects = ["a/b"]\n', "must be a bare project name"),
+            ('[workspace]\nkeep_projects = ["a:b"]\n', "must be a bare project name"),
+            ('[workspace]\nkeep_projects = [".."]\n', "must be a bare project name"),
+            ('[workspace]\nkeep_projects = ["a\\tb"]\n', "contains a control character"),
+            ('[workspace]\ndirs = ["/"]\n', "the filesystem root"),
+            ('[workspace]\ndirs = ["~"]\n', "your home directory"),
+            ('[workspace]\ndirs = ["~/"]\n', "your home directory"),
+            (f'[workspace]\ndirs = ["{self.temp}"]\n', "an ancestor of your home directory"),
+            ('[workspace]\ndirs = ["/Volumes"]\n' if os.path.isdir("/Volumes") else
+             '[workspace]\ndirs = ["/usr"]\n', "refusing to treat its children as projects"),
+            ('[workspace]\ndirs = ["/usr"]\n', "/usr"),
+            ('[workspace]\ndirs = ["/tmp"]\n', "refusing"),
+            (f'[workspace]\ndirs = ["{config.CHECKOUT}"]\n', "clean's own checkout"),
+            (f'[workspace]\ndirs = ["{config.CHECKOUT}/scripts"]\n', "clean's own checkout"),
+        ]
+        for text, message in cases:
+            with self.subTest(text=text):
+                self.fails(text, message)
+
+    def test_overridden_file_values_are_still_validated(self):
+        self.fails("[thresholds]\nvenv_days = 0\n", "venv_days", env={"CLEAN_VENV_AGE_DAYS": "7"})
+        self.fails('[workspace]\ndirs = ["/"]\n', "filesystem root",
+                   env={"CLEAN_PROJECT_DIR": str(self.ws)})
+
+    def test_deny_set(self):
+        home = str(self.home)
+        for path in ("/", "/Users" if home.startswith("/Users/") else "/private", home,
+                     "/Volumes", "/Volumes/External", "/mnt/disk", "/media/usb",
+                     "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/etc",
+                     "/var", "/opt", "/private", "/private/var", "/private/etc", "/private/tmp",
+                     home + "/Library", home + "/Library/Caches", home + "/Documents",
+                     home + "/Desktop", home + "/Downloads", home + "/Pictures",
+                     home + "/Movies", home + "/Music", home + "/.ssh", home + "/.gnupg"):
+            with self.subTest(path=path):
+                self.assertIsNotNone(config.dangerous(path, home))
+        for path in (home + "/code", home + "/Documents/code", "/Volumes/External/code",
+                     "/private/var/folders/x", "/opt/homebrew/src"):
+            with self.subTest(path=path):
+                self.assertIsNone(config.dangerous(path, home))
+
+    def test_symlink_to_home_is_rejected(self):
+        link = self.temp / "link"
+        link.symlink_to(self.home)
+        self.fails(f'[workspace]\ndirs = ["{link}"]\n', "your home directory")
+
+    def test_dirs_expansion_spaces_and_dedup(self):
+        (self.home / "code").mkdir()
+        trailing = self.temp / "trailing "
+        trailing.mkdir()
+        alias = self.temp / "alias"
+        alias.symlink_to(self.ws)
+        records = self.load(f'[workspace]\ndirs = ["~/code", "{self.ws}/", "{trailing}", '
+                            f'"{alias}", "{self.ws}/proj/.."]\n')
+        dirs = [value for key, source, value in records if key == "WORKSPACE_DIR"]
+        self.assertEqual(dirs, [f"{self.home}/code", str(self.ws), str(trailing)])
+        self.assertTrue(all(source == "file" for key, source, _ in records
+                            if key == "WORKSPACE_DIR"))
+
+    def test_output_contract(self):
+        records = self.load('[workspace]\nkeep_projects = ["a", "b c"]\n'
+                            '[thresholds]\nlake_days = 3\n')
+        self.assertTrue(all(len(r) == 3 and r[1] and r[2] for r in records), records)
+        self.assertIn(["KEEP_PROJECT", "file", "a"], records)
+        self.assertIn(["KEEP_PROJECT", "file", "b c"], records)
+        self.assertIn(["LAKE_AGE_DAYS", "file", "3"], records)
+        self.assertIn(["VENV_AGE_DAYS", "default", "7"], records)
+        self.assertIn(["TMP_AGE_HOURS", "default", "1"], records)
+        keys = [r[0] for r in records]
+        self.assertEqual(len(keys), 2 + len(config.THRESHOLDS))
+
+    def test_threshold_precedence(self):
+        for key, var, default, out in config.THRESHOLDS:
+            with self.subTest(key=key):
+                text = f"[thresholds]\n{key} = 42\n"
+                self.assertIn([out, "default", str(default)], self.load(""))
+                self.assertIn([out, "file", "42"], self.load(text))
+                self.assertIn([out, "env", "9"], self.load(text, {var: "9"}))
+                self.assertIn([out, "file", "42"], self.load(text, {var: ""}))
+                self.assertIn([out, "env", "9"], self.load("", {var: "9"}))
+
+    def test_invalid_env_threshold_uses_the_bash_message(self):
+        self.write("")
+        status, _, err = self.run_main("load", env=dict(self.env, CLEAN_CONFIG=str(self.file),
+                                                        CLEAN_LAKE_AGE_DAYS="07"))
+        self.assertEqual(status, 2)
+        self.assertEqual(err, "clean: age thresholds must be positive decimal integers "
+                              "(1–99999)\n")
+
+    def test_workspace_precedence(self):
+        other = self.temp / "other"
+        other.mkdir()
+        text = f'[workspace]\ndirs = ["{self.ws}"]\n'
+        def dirs(records):
+            return values(records, "WORKSPACE_DIR")
+        self.assertEqual(dirs(self.load(text)), [("file", str(self.ws))])
+        self.assertEqual(dirs(self.load(text, {"CLEAN_PROJECT_DIR": str(other)})),
+                         [("env", str(other))])
+        self.assertEqual(dirs(self.load(text, {"CLEAN_PROJECT_DIR": ""})), [("file", str(self.ws))])
+        self.assertEqual(dirs(self.load(text, {"CLEAN_PROJECTS": str(other)})), [])
+        # Without the key, auto-detect still picks only the first candidate.
+        (self.home / "Projects").mkdir()
+        (self.home / "src").mkdir()
+        self.assertEqual(dirs(self.load("")), [("default", f"{self.home}/Projects")])
+
+    def test_keep_projects_replace_not_merge(self):
+        text = '[workspace]\nkeep_projects = ["a", "b"]\n'
+        def keep(records):
+            return values(records, "KEEP_PROJECT")
+        self.assertEqual(keep(self.load(text)), [("file", "a"), ("file", "b")])
+        self.assertEqual(keep(self.load(text, {"CLEAN_KEEP_PROJECTS": "c::d"})),
+                         [("env", "c"), ("env", "d")])
+        self.assertEqual(keep(self.load(text, {"CLEAN_KEEP_PROJECTS": ""})),
+                         [("file", "a"), ("file", "b")])
+
+    def test_file_location(self):
+        xdg = self.temp / "xdg"
+        (xdg / "clean").mkdir(parents=True)
+        (xdg / "clean" / "config.toml").write_text("[thresholds]\nvenv_days = 2\n")
+        (self.home / ".config" / "clean").mkdir(parents=True)
+        (self.home / ".config" / "clean" / "config.toml").write_text(
+            "[thresholds]\nvenv_days = 3\n")
+        self.write("[thresholds]\nvenv_days = 4\n")
+        flag = self.temp / "flag.toml"
+        flag.write_text("[thresholds]\nvenv_days = 5\n")
+        def venv(result):
+            return [r for r in result[1].splitlines() if r.startswith("VENV_AGE_DAYS")]
+        base = dict(self.env)
+        self.assertEqual(venv(self.run_main("load", env=base)), ["VENV_AGE_DAYS\tfile\t3"])
+        base["XDG_CONFIG_HOME"] = str(xdg)
+        self.assertEqual(venv(self.run_main("load", env=base)), ["VENV_AGE_DAYS\tfile\t2"])
+        base["CLEAN_CONFIG"] = str(self.file)
+        self.assertEqual(venv(self.run_main("load", env=base)), ["VENV_AGE_DAYS\tfile\t4"])
+        self.assertEqual(venv(self.run_main("load", "--config", str(flag), env=base)),
+                         ["VENV_AGE_DAYS\tfile\t5"])
+        base["CLEAN_CONFIG"] = ""
+        self.assertEqual(venv(self.run_main("load", env=base)), ["VENV_AGE_DAYS\tfile\t2"])
+
+    def test_missing_files(self):
+        missing = str(self.temp / "missing.toml")
+        status, out, _ = self.run_main("load", env=self.env)
+        self.assertEqual(status, 0)
+        self.assertIn("VENV_AGE_DAYS\tdefault\t7", out)
+        for env, argv in ((dict(self.env, CLEAN_CONFIG=missing), ()),
+                          (self.env, ("--config", missing))):
+            status, _, err = self.run_main("check", *argv, env=env)
+            self.assertEqual(status, 2)
+            self.assertEqual(err, f"clean: {missing}: config file does not exist\n")
+        (self.home / ".config" / "clean" / "config.toml").mkdir(parents=True)
+        status, _, err = self.run_main("check", env=self.env)
+        self.assertEqual(status, 2)
+        self.assertIn("is not a regular file", err)
+        dangling = self.temp / "dangling.toml"
+        dangling.symlink_to(self.temp / "nowhere")
+        status, _, err = self.run_main("check", "--config", str(dangling), env=self.env)
+        self.assertEqual(status, 2)
+
+    def test_no_toml_reader_is_an_error(self):
+        self.write("[thresholds]\nvenv_days = 3\n")
+        hidden = {"tomllib": None, "tomli": None, "pip": None, "pip._vendor": None,
+                  "pip._vendor.tomli": None}
+        with mock.patch.dict(sys.modules, hidden):
+            status, out, err = self.run_main("load", env=dict(self.env, CLEAN_CONFIG=str(self.file)))
+        self.assertEqual(status, 2)
+        self.assertEqual(out, "")
+        self.assertIn(f"clean: {self.file}: no TOML reader is available", err)
+        # Without a file no reader is needed.
+        with mock.patch.dict(sys.modules, hidden):
+            status, _, _ = self.run_main("load", env=self.env)
+        self.assertEqual(status, 0)
+
+    def test_show(self):
+        status, out, _ = self.run_main("show", "--config", self.write(
+            f'[workspace]\ndirs = ["{self.ws}"]\n'), env=dict(self.env, CLEAN_TMP_AGE_HOURS="5"))
+        self.assertEqual(status, 0)
+        self.assertIn(f"config file = {self.file}  (flag)", out)
+        self.assertIn(f'workspace.dirs = ["{self.ws}"]  (file)', out)
+        self.assertIn("workspace.keep_projects = []  (default)", out)
+        self.assertIn("thresholds.tmp_clone_hours = 5  (env: CLEAN_TMP_AGE_HOURS)", out)
+        self.assertIn("thresholds.pycache_days = 14  (default)", out)
+        self.assertEqual(len(out.splitlines()), 3 + len(config.THRESHOLDS))
+
+    def test_usage(self):
+        for argv in ((), ("nope",), ("load", "--config"), ("load", "--config", ""),
+                     ("load", "--bogus", "x")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_main(*argv)[0], 2)
+
+
+class ScheduleTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name).resolve()
+
+    def test_job_environment_passes_config_location(self):
+        cwd = os.getcwd()
+        os.chdir(self.temp)
+        self.addCleanup(os.chdir, cwd)
+        env = schedule.job_environment({
+            "PATH": "/usr/bin", "HOME": "/nowhere", "CLEAN_CONFIG": "rel/config.toml",
+            "XDG_CONFIG_HOME": "xdg", "CLEAN_VENV_AGE_DAYS": "3", "CLEAN_UNRELATED": "x"})
+        self.assertEqual(env["CLEAN_CONFIG"], str(self.temp / "rel/config.toml"))
+        self.assertEqual(env["XDG_CONFIG_HOME"], str(self.temp / "xdg"))
+        self.assertEqual(env["CLEAN_VENV_AGE_DAYS"], "3")
+        self.assertNotIn("CLEAN_UNRELATED", env)
+        self.assertNotIn("HOME", env)
+
+    def test_file_values_are_not_copied_into_the_job(self):
+        cfg = self.temp / "config.toml"
+        cfg.write_text("[thresholds]\nvenv_days = 3\npycache_days = 4\n")
+        env = schedule.job_environment({"PATH": "/usr/bin", "CLEAN_CONFIG": str(cfg)})
+        self.assertEqual({k for k in env if k.startswith("CLEAN_")}, {"CLEAN_CONFIG"})
+
+    def test_only_clean_config_is_new_in_the_allowlist(self):
+        names = ("CLEAN_LOW_DISK_GIB", "CLEAN_PROJECT_DIR", "CLEAN_PROJECTS",
+                 "CLEAN_KEEP_PROJECTS", "CLEAN_SCRATCH_ROOTS", "CLEAN_SCRATCH_PATTERN",
+                 "CLEAN_DOCKER_SEARCH_ROOTS", "CLEAN_SCCACHE_MIN_MIB", "CLEAN_CONFIG",
+                 "CLEAN_FOO", "CLEAN_EVENT_FILE", "CLEAN_ACTIVITY_SNAPSHOT")
+        env = schedule.job_environment({"PATH": "/usr/bin", **{n: "1" for n in names}})
+        self.assertEqual({k for k in env if k.startswith("CLEAN_")},
+                         set(names) - {"CLEAN_FOO", "CLEAN_EVENT_FILE", "CLEAN_ACTIVITY_SNAPSHOT"})
+
+    def test_install_rejects_an_invalid_config_before_launchctl(self):
+        cfg = self.temp / "config.toml"
+        cfg.write_text("[thresholds]\nvenv_day = 3\n")
+        plist = self.temp / "job.plist"
+        with mock.patch.dict(os.environ, {"CLEAN_CONFIG": str(cfg), "HOME": str(self.temp)}), \
+                mock.patch.object(schedule, "launchctl") as launchctl, \
+                mock.patch.object(schedule, "disk_floor"):
+            with self.assertRaises(ValueError) as caught:
+                schedule.install(plist, self.temp / "log", "gui/0", 24)
+        self.assertIn(f"{cfg}: unknown key 'thresholds.venv_day'", str(caught.exception))
+        launchctl.assert_not_called()
+        self.assertFalse(plist.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
