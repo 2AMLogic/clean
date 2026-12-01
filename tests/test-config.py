@@ -528,7 +528,8 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("workspace.keep_projects = []  (default)", out)
         self.assertIn("thresholds.tmp_clone_hours = 5  (env: CLEAN_TMP_AGE_HOURS)", out)
         self.assertIn("thresholds.pycache_days = 14  (default)", out)
-        self.assertEqual(len(out.splitlines()), 3 + len(config.THRESHOLDS))
+        self.assertEqual(len(out.splitlines()),
+                         3 + len(config.THRESHOLDS) + 2 + len(config.SWEEP_LIMITS))
 
     def test_usage(self):
         for argv in ((), ("nope",), ("load", "--config"), ("load", "--config", ""),
@@ -662,6 +663,126 @@ class ScheduleTests(unittest.TestCase):
             self.install()
         self.assertIn("auto-detected workspace", str(caught.exception))
         self.assertFalse((home / "job.plist").exists())
+
+
+class SweepConfigTests(unittest.TestCase):
+    """[scratch] and thresholds.sccache_min_mib: the cache and scratch sweep."""
+    setUp = ConfigTests.setUp
+    write = ConfigTests.write
+    run_main = ConfigTests.run_main
+    load = ConfigTests.load
+    fails = ConfigTests.fails
+
+    SWEEP_KEYS = {"SCRATCH_ROOT", "SCRATCH_PATTERN"} | {o for *_, o in config.SWEEP_LIMITS}
+
+    def sweep(self, records):
+        return [r for r in records if r[0] in self.SWEEP_KEYS]
+
+    def test_validation_errors(self):
+        afile = self.temp / "afile"
+        afile.write_text("")
+        colon = self.temp / "a:b"
+        colon.mkdir()
+        cases = [
+            ("[scratch]\nroot = []\n", "unknown key 'scratch.root' (did you mean 'roots'?)"),
+            ("[scratch]\nsccache_min_mib = 5\n",
+             "unknown key 'scratch.sccache_min_mib' (it belongs in [thresholds])"),
+            ("[thresholds]\nnpx_days = 5\n", "unknown key 'thresholds.npx_days'"),
+            ("scratch = 1\n", "'scratch' must be a table"),
+            ('[scratch]\nroots = "/x"\n', "scratch.roots must be a list"),
+            ("[scratch]\nroots = [1]\n", "scratch.roots must contain only strings"),
+            ('[scratch]\nroots = [""]\n', "must not contain an empty string"),
+            ('[scratch]\nroots = ["rel"]\n', "must be absolute or start with ~/"),
+            ('[scratch]\nroots = ["~root/x"]\n', "~user paths are not supported"),
+            (f'[scratch]\nroots = ["{self.temp}/missing"]\n', "does not exist"),
+            (f'[scratch]\nroots = ["{afile}"]\n', "is not a directory"),
+            (f'[scratch]\nroots = ["{colon}"]\n', "contains ':'"),
+            (f'[scratch]\nroots = ["{self.ws}\\n"]\n', "contains a control character"),
+            ('[scratch]\nroots = ["/"]\n', "the filesystem root; refusing to sweep it"),
+            ('[scratch]\nroots = ["~"]\n', "your home directory; refusing to sweep it"),
+            (f'[scratch]\nroots = ["{self.temp}"]\n', "an ancestor of your home directory"),
+            ('[scratch]\nroots = ["/usr"]\n', "refusing to sweep it"),
+            ('[scratch]\nroots = ["/tmp"]\n', "refusing to sweep it"),
+            (f'[scratch]\nroots = ["{config.CHECKOUT}"]\n', "clean's own checkout"),
+            ("[scratch]\npattern = 1\n", "scratch.pattern must be a string"),
+            ('[scratch]\npattern = ""\n', "scratch.pattern must not be empty"),
+            ('[scratch]\npattern = "a/*"\n', "must match a name, not a path"),
+            ('[scratch]\npattern = "a\\t*"\n', "contains a control character"),
+        ]
+        for table, key, *_ in config.SWEEP_LIMITS:
+            name = f"{table}.{key}"
+            cases += [
+                (f'[{table}]\n{key} = "7"\n', f"{name} must be an integer from 1 to 1000000"),
+                (f"[{table}]\n{key} = true\n", f"{name} must be an integer"),
+                (f"[{table}]\n{key} = 7.0\n", f"{name} must be an integer"),
+                (f"[{table}]\n{key} = 0\n", f"{name} must be from 1 to 1000000"),
+                (f"[{table}]\n{key} = 1000001\n", f"{name} must be from 1 to 1000000"),
+            ]
+        for text, message in cases:
+            with self.subTest(text=text):
+                self.fails(text, message)
+
+    def test_symlink_to_home_is_refused_as_a_scratch_root(self):
+        alias = self.temp / "alias"
+        alias.symlink_to(self.home)
+        self.fails(f'[scratch]\nroots = ["{alias}"]\n', "your home directory")
+
+    def test_overridden_file_values_are_still_validated(self):
+        self.fails("[scratch]\nnpx_days = 0\n", "scratch.npx_days",
+                   env={"CLEAN_NPX_AGE_DAYS": "7"})
+        self.fails('[scratch]\nroots = ["/"]\n', "filesystem root",
+                   env={"CLEAN_SCRATCH_ROOTS": str(self.ws)})
+        self.fails('[scratch]\npattern = "a/b"\n', "scratch.pattern",
+                   env={"CLEAN_SCRATCH_PATTERN": "x*"})
+
+    def test_nothing_is_emitted_without_file_values(self):
+        """Defaults and environment values are the helpers' own business."""
+        env = {var: "5" for _, _, var, _, _ in config.SWEEP_LIMITS}
+        env.update(CLEAN_SCRATCH_ROOTS=str(self.ws), CLEAN_SCRATCH_PATTERN="x*")
+        self.assertEqual(self.sweep(self.load()), [])
+        self.assertEqual(self.sweep(self.load("")), [])
+        self.assertEqual(self.sweep(self.load("", env)), [])
+        # Environment values are not validated here; the helper reports them.
+        self.assertEqual(self.sweep(self.load("", {"CLEAN_NPX_AGE_DAYS": "abc"})), [])
+
+    def test_limit_precedence(self):
+        for table, key, var, default, out in config.SWEEP_LIMITS:
+            with self.subTest(key=key):
+                text = f"[{table}]\n{key} = 42\n"
+                self.assertEqual(self.sweep(self.load(text)), [[out, "file", "42"]])
+                self.assertEqual(self.sweep(self.load(text, {var: "9"})), [])
+                self.assertEqual(self.sweep(self.load(text, {var: ""})), [[out, "file", "42"]])
+                status, shown, _ = self.run_main("show", "--config", self.write(text),
+                                                 env=dict(self.env, **{var: "9"}))
+                self.assertEqual(status, 0)
+                self.assertIn(f"{table}.{key} = 9  (env: {var})", shown)
+                status, shown, _ = self.run_main("show", env=self.env)
+                self.assertIn(f"{table}.{key} = {default}  (default)", shown)
+
+    def test_roots_and_pattern(self):
+        (self.home / "scratch").mkdir()
+        alias = self.temp / "alias"
+        alias.symlink_to(self.ws)
+        text = (f'[scratch]\nroots = ["~/scratch", "{self.ws}", "{alias}"]\n'
+                'pattern = "review-*.tmp"\n')
+        self.assertEqual(self.sweep(self.load(text)), [
+            ["SCRATCH_ROOT", "file", f"{self.home}/scratch"],
+            ["SCRATCH_ROOT", "file", str(self.ws)],
+            ["SCRATCH_PATTERN", "file", "review-*.tmp"]])
+        env = {"CLEAN_SCRATCH_ROOTS": "/elsewhere", "CLEAN_SCRATCH_PATTERN": "x*"}
+        self.assertEqual(self.sweep(self.load(text, env)), [])
+        empty = {"CLEAN_SCRATCH_ROOTS": "", "CLEAN_SCRATCH_PATTERN": ""}
+        self.assertEqual(len(self.sweep(self.load(text, empty))), 3)
+        self.assertEqual(self.sweep(self.load("[scratch]\nroots = []\n")), [])
+        status, shown, _ = self.run_main("show", "--config", self.write(text),
+                                         env=dict(self.env, **env))
+        self.assertIn('scratch.roots = ["/elsewhere"]  (env: CLEAN_SCRATCH_ROOTS)', shown)
+        self.assertIn('scratch.pattern = "x*"  (env: CLEAN_SCRATCH_PATTERN)', shown)
+        status, shown, _ = self.run_main("show", "--config", self.write(text), env=self.env)
+        self.assertIn(f'scratch.roots = ["{self.home}/scratch", "{self.ws}"]  (file)', shown)
+        status, shown, _ = self.run_main("show", env=self.env)
+        self.assertIn("scratch.roots = []  (default)", shown)
+        self.assertIn("scratch.pattern = none  (default: mktemp-style names)", shown)
 
 
 if __name__ == "__main__":

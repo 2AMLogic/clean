@@ -188,7 +188,8 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "Config file (optional): \${XDG_CONFIG_HOME:-~/.config}/clean/config.toml"
     echo "  [workspace]   dirs = [\"~/code\"], keep_projects = [\"name\"]"
     echo "  [thresholds]  venv_days, pycache_days, target_days, node_modules_days,"
-    echo "                worktree_days, lake_days, tmp_clone_hours"
+    echo "                worktree_days, lake_days, tmp_clone_hours, sccache_min_mib"
+    echo "  [scratch]     roots, pattern, tmp_days, session_days, scratch_days, npx_days"
     echo "  Precedence: flag > environment > config file > built-in default."
     echo "  Unknown keys, wrong types and unsafe workspace dirs are errors."
     echo ""
@@ -317,9 +318,19 @@ if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
             WORKTREE_AGE_DAYS) WORKTREE_AGE_DAYS=$value ;;
             LAKE_AGE_DAYS) LAKE_AGE_DAYS=$value ;;
             TMP_AGE_HOURS) TMP_AGE_HOURS=$value ;;
+            # Sweep settings, emitted only when the file sets them, reach
+            # scripts/system_sweep.py as the variables it already reads.
+            SCRATCH_ROOT) scratch_roots="${scratch_roots:+$scratch_roots:}$value" ;;
+            SCRATCH_PATTERN) export CLEAN_SCRATCH_PATTERN=$value ;;
+            SCRATCH_TMP_DAYS) export CLEAN_TMP_AGE_DAYS=$value ;;
+            SCRATCH_SESSION_DAYS) export CLEAN_SESSION_AGE_DAYS=$value ;;
+            SCRATCH_SCRATCH_DAYS) export CLEAN_SCRATCH_AGE_DAYS=$value ;;
+            SCRATCH_NPX_DAYS) export CLEAN_NPX_AGE_DAYS=$value ;;
+            SCCACHE_MIN_MIB) export CLEAN_SCCACHE_MIN_MIB=$value ;;
             *) die "internal error: unexpected config key '$key'" ;;
         esac
     done <<< "$cfg"
+    [ -z "${scratch_roots:-}" ] || export CLEAN_SCRATCH_ROOTS=$scratch_roots
 fi
 for value in "$VENV_AGE_DAYS" "$TMP_AGE_HOURS" "$PYCACHE_AGE_DAYS" "$TARGET_AGE_DAYS" "$NODE_MODULES_AGE_DAYS" "$WORKTREE_AGE_DAYS" "$LAKE_AGE_DAYS"; do
     [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || die "age thresholds must be positive decimal integers (1–99999)"

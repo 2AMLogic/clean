@@ -399,5 +399,53 @@ mkdir -p "$F/swap/auto/Library/app"
 : > "$F/swap/auto/Library/app/old.pyc"; touch -t 200001010000 "$F/swap/auto/Library/app/old.pyc"
 swapped "auto-detected workspace" "$F/swap/auto" "$F/swap/auto/GitHub" "auto-detected workspace"
 
+# 13. [scratch] and thresholds.sccache_min_mib reach the cache and scratch
+# sweep as the variables it reads. A python3 shim records the environment
+# system_sweep.py would get and skips it and the report; a git shim keeps the
+# temporary-clone pass out of the real /private/tmp.
+mkdir -p "$F/sweep/bin" "$F/sweep/home/scratch"
+cat > "$F/sweep/bin/python3" <<EOF
+#!/bin/sh
+case "\$*" in
+    *system_sweep.py*) env | LC_ALL=C grep -E '^CLEAN_(SCRATCH_ROOTS|SCRATCH_PATTERN|TMP_AGE_DAYS|SESSION_AGE_DAYS|SCRATCH_AGE_DAYS|NPX_AGE_DAYS|SCCACHE_MIN_MIB)=' | LC_ALL=C sort > "$F/sweep/env"; exit 0 ;;
+    *system_report.py*) exit 0 ;;
+esac
+exec /usr/bin/python3 "\$@"
+EOF
+printf '#!/bin/sh\ncase "$*" in *"/private/tmp/"*) exit 1;; esac\nexec /usr/bin/git "$@"\n' > "$F/sweep/bin/git"
+chmod +x "$F/sweep/bin/python3" "$F/sweep/bin/git"
+sweep_env() {  # sweep_env [VAR=value ...]: the sweep's CLEAN_* variables
+    rm -f "$F/sweep/env"
+    out=$(run "HOME=$F/sweep/home" "PATH=$F/sweep/bin:/usr/bin:/bin" "$@" -- --system-only --check 2>&1)
+    status=$?
+    got=$(cat "$F/sweep/env" 2>/dev/null)
+}
+config sweep "[scratch]\nroots = [\"~/scratch\", \"$F/with space\"]\npattern = \"review-*.tmp\"\ntmp_days = 11\nsession_days = 12\nscratch_days = 13\nnpx_days = 14\n[thresholds]\nsccache_min_mib = 15\n"
+sweep_env
+check "no config: the sweep sees no CLEAN_* settings" '[ "$status" = 0 ] && [ -z "$got" ]'
+sweep_env CLEAN_NPX_AGE_DAYS=2 CLEAN_SCRATCH_PATTERN='x*'
+check "no config: environment values reach the sweep unchanged" \
+    '[ "$got" = "CLEAN_NPX_AGE_DAYS=2"$'"'"'\n'"'"'"CLEAN_SCRATCH_PATTERN=x*" ]'
+want="CLEAN_NPX_AGE_DAYS=14
+CLEAN_SCCACHE_MIN_MIB=15
+CLEAN_SCRATCH_AGE_DAYS=13
+CLEAN_SCRATCH_PATTERN=review-*.tmp
+CLEAN_SCRATCH_ROOTS=$F/sweep/home/scratch:$F/with space
+CLEAN_SESSION_AGE_DAYS=12
+CLEAN_TMP_AGE_DAYS=11"
+sweep_env "CLEAN_CONFIG=$F/sweep.toml"
+check "[scratch] and sccache_min_mib reach the sweep" '[ "$status" = 0 ] && [ "$got" = "$want" ]'
+sweep_env "CLEAN_CONFIG=$F/sweep.toml" CLEAN_NPX_AGE_DAYS=2 "CLEAN_SCRATCH_ROOTS=$F/tmp" CLEAN_SCCACHE_MIN_MIB=
+check "environment beats [scratch]; an empty variable falls through to the file" \
+    '[[ "$got" == *"CLEAN_NPX_AGE_DAYS=2"* && "$got" == *"CLEAN_SCRATCH_ROOTS=$F/tmp"$'"'"'\n'"'"'* \
+        && "$got" == *"CLEAN_SCCACHE_MIN_MIB=15"* && "$got" == *"CLEAN_TMP_AGE_DAYS=11"* ]]'
+config badroot "[scratch]\nroots = [\"~\"]\n"
+sweep_env "CLEAN_CONFIG=$F/badroot.toml"
+check "a refused scratch root aborts before the sweep runs" \
+    '[ "$status" = 2 ] && [ ! -e "$F/sweep/env" ] && [[ "$out" == *"clean: $F/badroot.toml: scratch.roots entry '"'"'~'"'"' is your home directory; refusing to sweep it"* ]]'
+out=$(run "HOME=$F/sweep/home" "CLEAN_CONFIG=$F/sweep.toml" -- --show-config 2>&1)
+check "--show-config reports [scratch] values from the file" \
+    '[[ "$out" == *"scratch.npx_days = 14  (file)"* && "$out" == *"thresholds.sccache_min_mib = 15  (file)"* ]]'
+
 if [ "$FAILS" -gt 0 ]; then echo "$FAILS failure(s)"; exit 1; fi
 echo "all config tests passed"
