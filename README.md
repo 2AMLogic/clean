@@ -260,6 +260,9 @@ tmp_days = 7
 session_days = 3
 scratch_days = 7
 npx_days = 7
+
+[retention]
+codex_sessions_days = 30                  # off unless set; at least 7
 ```
 
 | Key | Environment variable | Default |
@@ -280,9 +283,12 @@ npx_days = 7
 | `scratch.session_days` | `CLEAN_SESSION_AGE_DAYS` | `3` |
 | `scratch.scratch_days` | `CLEAN_SCRATCH_AGE_DAYS` | `7` |
 | `scratch.npx_days` | `CLEAN_NPX_AGE_DAYS` | `7` |
+| `retention.codex_sessions_days` | none | off |
 
 The `[scratch]` keys and `sccache_min_mib` configure the
 [scratch and package-cache sweep](#scratch-directories-and-package-caches).
+`[retention]` turns on [session history pruning](#session-history); it can
+only be set in the file.
 
 - **Location**: `--config FILE` beats `CLEAN_CONFIG=FILE`, which beats
   `${XDG_CONFIG_HOME:-~/.config}/clean/config.toml`. A missing default file is
@@ -499,8 +505,9 @@ against the real `ELAN_HOME` or `RUSTUP_HOME`.
 
 The step needs the whole workspace: every workspace project (including those
 on the keep list and runtime-protected ones) and every worktree `git worktree
-list` registers for them. Scoped runs (`--project`, `CLEAN_PROJECTS`) and runs
-without a workspace skip it with one line.
+list` registers for them. Scoped runs (`--project`, `CLEAN_PROJECTS`) skip it
+with one line. A run with no workspace projects reports every toolchain as
+`keep set incomplete: no workspace projects` and removes nothing.
 
 - **elan:** candidates are the toolchains `elan toolchain gc --json` reports
   unused, queried against a disposable copy of elan's metadata (never `gc` on
@@ -529,6 +536,107 @@ failed `elan` metadata query, or a failed `git worktree list`.
 The rustup keep set is a heuristic: a `cargo +nightly` in a script or CI file
 cannot be seen. A removed toolchain is downloaded again on first use, which
 costs time and fails offline; that is why removal needs `--aggressive`.
+
+## Session history
+
+Agent CLIs keep every session on disk. `clean` reports these stores under
+"Large tool homes" and, by default, deletes none of them. Pruning Codex
+session history is opt-in:
+
+```toml
+[retention]
+codex_sessions_days = 30
+```
+
+With the key set, the "Session history" step removes Codex rollout files whose
+modification time is more than that many days old. The value must be an
+integer from 7 to 99999; anything else (`3`, `"30"`, `30.5`, `true`) stops the
+run with exit status 2 before anything is cleaned. There is no environment
+variable for it. Without the key the step does not run and no file is
+examined.
+
+What is eligible, and nothing else:
+
+- Regular files named `rollout-*.jsonl` (or `.jsonl.gz`, `.jsonl.zst`) in the
+  `YYYY/MM/DD` directories under `~/.codex/sessions`.
+- `~/.codex` and `~/.codex/sessions` must be real directories you own, not
+  symlinks; otherwise the step is skipped. Directories are opened without
+  following symlinks, so nothing is reached through a link, and files on
+  another filesystem or owned by someone else are kept.
+- Files with more than one hard link are kept.
+- Files any process has open, or whose path appears in a running command,
+  are kept. The step takes one `lsof` snapshot; if it cannot, it keeps every
+  file and says why.
+- Each file is checked again just before it is unlinked, and kept if it
+  changed.
+- `auth.json`, `config.toml`, `history.jsonl`, `session_index.jsonl` and any
+  `*.sqlite*` file are never touched.
+
+Day, month and year directories that the run emptied are removed afterwards;
+`~/.codex/sessions` itself never is. `--check` reports the count and bytes it
+would remove and the files it keeps by reason (recent, open, hard-linked) and
+changes nothing. Runs scoped with `--project` or `CLEAN_PROJECTS` skip the
+step.
+
+`~/.codex/session_index.jsonl` is not edited, so it keeps entries for deleted
+rollout files. Whether `codex resume` tolerates such entries has **not been
+verified**; expect pruned sessions to be missing from, or fail to open in,
+the resume list.
+
+The report adds one line under each store of 1 GiB or more:
+
+- `~/.codex/sessions`, when `codex_sessions_days` is unset: the key to set.
+- `~/.claude/projects`: Claude Code prunes its own transcripts with the
+  `cleanupPeriodDays` setting in `~/.claude/settings.json`; `clean` does not
+  prune this store.
+- `~/.codex/thread_history_*.sqlite`: report only; `clean` never modifies
+  another application's database.
+- `~/.local/state/*`: report only.
+
+## Versioned tool installs
+
+Some tools keep one directory per installed version and leave old ones behind,
+for example `~/.loom/opt/opencode-<version>/`. System cleanup removes an old
+version only when all of these hold:
+
+- It is a real directory (not a symlink) directly under `~/.loom/opt`, owned
+  by you, on the same filesystem, named `<tool>-<version>` with a version that
+  starts with `digits.digits`.
+- Every Loom config that exists could be read: `~/.loom/config.json`,
+  `~/.loom/fleet.json`, `~/.config/loom/config.json`, the Loom defaults file,
+  and the Loom configs of every workspace project. One unreadable config keeps
+  every version. Only a path with nothing at it counts as absent; a dangling
+  symlink, a directory or any other non-file there counts as unreadable.
+- It is not referenced (by its full directory name in a config, a
+  `<tool>_version` setting, a `LOOM_*_BIN` / `LOOM_*_VERSION` variable, or the
+  tool's binary on `PATH`), and another version of the same tool is. When no
+  version of a tool is referenced, all of them are kept. A referenced symlink
+  in the same directory, such as `tool-1.2 -> tool-1.2.5`, only keeps its
+  target; it does not count as a referenced version.
+- Its version is lower than every referenced version, comparing each
+  numeric component (`1.10` is higher than `1.9`). A higher version may be a
+  staged upgrade and is kept, as is any version whose order is unclear.
+- It is not the rollback copy, the highest version below the referenced one.
+  `--aggressive` removes the rollback copy too.
+- Nothing inside changed in the last 30 days, and no process has a file open
+  in it or names it on its command line, under either its `~/.loom` path or
+  its resolved real path. These checks and the directory's
+  identity are repeated immediately before deletion.
+
+Removal deletes the install itself (`node_modules/`, `package.json` and the
+rest) and `xdg/bin` and `xdg/cache`. It keeps the rest of `xdg/`, including
+`xdg/data` and `xdg/state`, which hold that version's session history and
+possibly credentials, and reports their size. A version directory left holding
+only that state is reported as kept ("install already removed") on later runs
+and is never a removal candidate again; delete it yourself once you no longer
+need its history. If a removal fails part-way, the run reports the version as
+failed with the bytes freed so far and exits nonzero; the next run tries again.
+
+`--check` prints one line per version directory: kept with the reason, or
+would remove with the bytes the install occupies. Runs scoped with `--project`
+or `CLEAN_PROJECTS` skip this step, since they do not scan every workspace
+project's config. The system report adds the same reason to each unreferenced
+version it lists.
 
 ## Requirements
 
