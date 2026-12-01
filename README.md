@@ -253,7 +253,9 @@ tmp_clone_hours = 1
   compare the directories themselves, not their spelling, so a different case,
   a symlink or a `/System/Volumes/Data/...` path is caught too; a path that
   cannot be examined is refused. Each directory is scanned under its canonical
-  name, once.
+  name, once. Just before its projects are listed, each directory is checked
+  again; if it has since been replaced (by a symlink, for example), the run
+  stops before anything is cleaned.
   Paths are taken literally: `$VAR` and `~user` are not expanded.
 - **TOML reader**: Python 3.11's `tomllib`, else `tomli`, else the copy inside
   pip that ships with the macOS developer tools' Python 3.9. If a config file

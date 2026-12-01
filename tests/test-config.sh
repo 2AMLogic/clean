@@ -201,6 +201,40 @@ else
     echo "skip  data-volume checks: no firmlinked data volume"
 fi
 
+# A workspace dir that passed validation is checked again before its children
+# are listed. The python3 shim swaps it for a symlink to the (fixture) home
+# directory as soon as the loader has returned.
+mkdir -p "$F/swap/ws/proj" "$F/swap/home/Library/app" "$F/swap/home/.config/clean" "$F/swap/bin"
+for p in "$F/swap/ws/proj" "$F/swap/home/Library/app"; do
+    : > "$p/old.pyc"; touch -t 200001010000 "$p/old.pyc"
+done
+ln -s "$F/swap/ws" "$F/swap/wslink"
+printf '[workspace]\ndirs = ["%s"]\n' "$F/swap/wslink" > "$F/swap/home/.config/clean/config.toml"
+cat > "$F/swap/bin/python3" <<'SHIM'
+#!/bin/sh
+/usr/bin/python3 "$@"
+status=$?
+case "$*" in
+    *"/config.py load"*)
+        [ -z "${SWAP_DIR:-}" ] || { mv "$SWAP_DIR" "$SWAP_DIR.real" && ln -s "$HOME" "$SWAP_DIR"; } ;;
+esac
+exit "$status"
+SHIM
+chmod +x "$F/swap/bin/python3"
+SWAP=("HOME=$F/swap/home" "PATH=$F/swap/bin:$F/bin:/usr/bin:/bin")
+out=$(run "${SWAP[@]}" -- --projects-only --check 2>&1); status=$?
+check "unchanged workspace dir (named through a symlink) is scanned" \
+    '[ "$status" = 0 ] && [[ "$out" == *"$F/swap/ws/proj/old.pyc"* && "$out" == *"(1 workspaces)"* ]]'
+for mode in --check ""; do
+    out=$(run "${SWAP[@]}" "SWAP_DIR=$F/swap/ws" -- --projects-only $mode 2>&1); status=$?
+    check "workspace dir swapped for a symlink after validation is refused (${mode:-clean})" \
+        '[ "$status" = 2 ] && [ -L "$F/swap/ws" ] && [[ "$out" == *"clean: workspace.dirs entry '"'"'$F/swap/ws'"'"' changed after it was validated"* ]] \
+            && [[ "$out" != *"Would remove"* && "$out" != *"Removing"* && "$out" != *"$F/swap/home/Library"* ]] \
+            && [ -f "$F/swap/home/Library/app/old.pyc" ] && [ -f "$F/swap/ws.real/proj/old.pyc" ]'
+    rm "$F/swap/ws"
+    mv "$F/swap/ws.real" "$F/swap/ws"
+done
+
 out=$(run "$WS" "CLEAN_CONFIG=$F/missing.toml" -- --projects-only --check 2>&1); status=$?
 check "missing CLEAN_CONFIG file is an error" \
     '[ "$status" = 2 ] && [[ "$out" == *"clean: $F/missing.toml: config file does not exist"* ]]'

@@ -264,6 +264,7 @@ esac
 # scripts/config.py resolves flag > env > file > default and validates the
 # file; any error aborts here, before anything is cleaned.
 PROJECT_DIRS=()
+VALIDATED_DIRS=()
 [ -z "$PROJECT_DIR" ] || PROJECT_DIRS=("$PROJECT_DIR")
 KEEP_PROJECTS=${CLEAN_KEEP_PROJECTS:-}
 KEEP_REASON=CLEAN_KEEP_PROJECTS
@@ -276,7 +277,9 @@ if [ -n "$CONFIG_FLAG" ] || [ -n "${CLEAN_CONFIG:-}" ] \
     while IFS=$'\t' read -r key source value; do
         case "$key" in
             "") ;;
-            WORKSPACE_DIR) PROJECT_DIRS+=("$value") ;;
+            WORKSPACE_DIR)
+                PROJECT_DIRS+=("$value")
+                [ "$source" != file ] || VALIDATED_DIRS+=("$value") ;;
             KEEP_PROJECT)
                 KEEP_PROJECTS="${KEEP_PROJECTS:+$KEEP_PROJECTS:}$value"
                 [ "$source" = env ] || KEEP_REASON=workspace.keep_projects ;;
@@ -295,14 +298,30 @@ for value in "$VENV_AGE_DAYS" "$TMP_AGE_HOURS" "$PYCACHE_AGE_DAYS" "$TARGET_AGE_
     [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || die "age thresholds must be positive decimal integers (1–99999)"
 done
 
+# scripts/config.py validated each workspace.dirs entry and emitted its
+# canonical physical path. Listing happens later, so confirm the path is still
+# that directory: not a symlink, and still its own physical path. A directory
+# swapped for a symlink (to the home directory, say) after validation would
+# otherwise have its target's children listed as projects.
+verify_workspace_dir() {
+    local validated
+    for validated in ${VALIDATED_DIRS[@]+"${VALIDATED_DIRS[@]}"}; do
+        [ "$validated" = "$1" ] || continue
+        [ ! -L "$1" ] && [ "$(cd -- "$1" 2>/dev/null && pwd -P)" = "$1" ] \
+            || die "workspace.dirs entry '$1' changed after it was validated; refusing to treat its children as projects"
+    done
+}
 if [ "$EXPLICIT_PROJECTS" = false ]; then
     if [ "${#PROJECT_DIRS[@]}" -gt 0 ]; then
         for PROJECT_DIR in "${PROJECT_DIRS[@]}"; do
             [ -d "$PROJECT_DIR" ] || die "invalid CLEAN_PROJECT_DIR '$PROJECT_DIR'"
+            verify_workspace_dir "$PROJECT_DIR"
             for project in "$PROJECT_DIR"/*; do
                 [ -d "$project" ] && [ ! -L "$project" ] || continue
                 add_project "$project"
             done
+            # Again after listing, in case it was swapped while being listed.
+            verify_workspace_dir "$PROJECT_DIR"
         done
     elif [ -n "$PHASE" ] && [ "$RUN_SYSTEM" = false ]; then
         die "select a workspace with --project or CLEAN_PROJECT_DIR"
