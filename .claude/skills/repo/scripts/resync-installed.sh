@@ -28,12 +28,17 @@
 # below for the split) it shares with install.sh:
 #   .claude/skills/repo/SKILL.md                        <- skills/repo/SKILL.md
 #   .claude/skills/repo/hooks/*.sh                      <- hooks/repo/*.sh
-#   .claude/skills/repo/scripts/repo-remote.sh          <- scripts/repo/repo-remote.sh
+#     (guard-destructive.sh only when install-metadata.json's guardHookInstalled
+#     is true/absent — repo#490: a target that deferred to another tool's guard
+#     at install time never had this file, and a resync must not start adding it
+#     — and never when the operator opted out with `install.sh --no-guard`,
+#     recorded as "guardHook": "disabled" and preserved on every re-stamp, repo#557)
 #   .claude/skills/repo/scripts/repo-scrub-forks.sh     <- scripts/repo/repo-scrub-forks.sh
 #   .claude/skills/repo/scripts/resync-installed.sh     <- scripts/repo/resync-installed.sh
 #   .claude/commands/repo/<cmd>.md                      <- commands/repo/<cmd>.md
 #   .agents/skills/repo/SKILL.md                        <- skills/repo/SKILL.md (Codex form)
-#   .agents/skills/repo/references/<cmd>.md             <- commands/repo/<cmd>.md
+#   .agents/skills/repo-<cmd>/SKILL.md                  <- commands/repo/<cmd>.md (Codex form)
+#   (.agents/skills/repo/references/ is removed: pre-#676 layout, marker-gated)
 #   CLAUDE.md (REPO-SKILLS block, restamped to $VERSION) <- targeted field edit, not a copy
 #
 # The Codex half is refreshed ONLY when it is already installed and carries this
@@ -62,6 +67,23 @@
 #   .gitignore             - the sidecar-ignore entry, written by install.sh
 #   config.json            - consumer-owned guard toggles; never generated here
 #
+# REPO-OWNED PINS (requirement C10, repo#511). A consumer declares an installed
+# path theirs by listing it in `.claude/skills/repo/resync-ignore`, one
+# target-relative path per line (`#` comments and blank lines ignored; a trailing
+# `/` pins a whole subtree). A pinned destination is reported as `pinned` and its
+# content is never written — by this script OR by install.sh, which reads the
+# same list through the same lib/resync-ignore.sh, because a pin honored by only
+# one of the two writers is undone by the other on its next run.
+#
+# Before this list existed, the only edit to a vendored file that survived a
+# reinstall was no edit at all. One consumer lost the same `/repo:scrub`
+# customization four times over a few months (2am#463 -> #593 -> #594 ->
+# v0.11.12 -> #775/#776 -> v0.12.2/v0.14.0 -> #1596) for exactly that reason. A
+# pin that matches nothing this run is reported as a dead pin rather than left
+# silent — see lib/resync-ignore.sh for the full format and the rationale on
+# what the list deliberately does NOT cover (metadata, settings.json,
+# .gitignore, CLAUDE.md's marker block).
+#
 # IT NEVER UNINSTALLS. There is no code path in this file that removes a file in
 # the target: the only `rm` calls target temp files this script itself created.
 # A file under the installed surfaces with no counterpart in the source (a
@@ -74,7 +96,10 @@
 #   2. .claude/skills/repo/.install-local.json -> "source" (the gitignored,
 #      machine-local sidecar).
 #   3. install-metadata.json -> "source" (pre-split installs embedded it inline).
-#   4. Otherwise: error. A source clone is required — this script refreshes FROM
+#   4. When TARGET is a linked git worktree: the PRIMARY checkout's
+#      .claude/skills/repo/.install-local.json -> "source" (primary found via
+#      git rev-parse --git-common-dir; a worktree never has the gitignored sidecar).
+#   5. Otherwise: error. A source clone is required — this script refreshes FROM
 #      something; it cannot invent the new bytes.
 #
 # ATOMIC WRITES + DEFERRED SELF-UPDATE: every file is written by rendering into a
@@ -230,13 +255,27 @@ else
     SOURCE_ROOT="$(json_string "$METADATA" source)"
     [[ -n "$SOURCE_ROOT" ]] && SOURCE_ORIGIN="legacy inline field (install-metadata.json)"
   fi
+  if [[ -z "$SOURCE_ROOT" ]]; then
+    # A linked worktree never has the gitignored sidecar; the primary checkout
+    # (where install.sh ran) does. Any failure here just falls through.
+    PRIMARY_ROOT=""
+    if COMMON_DIR="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)" && [[ -n "$COMMON_DIR" ]]; then
+      [[ "$COMMON_DIR" == /* ]] || COMMON_DIR="$TARGET/$COMMON_DIR"
+      PRIMARY_ROOT="$(cd "$COMMON_DIR/.." 2>/dev/null && pwd -P)" || PRIMARY_ROOT=""
+    fi
+    if [[ -n "$PRIMARY_ROOT" && "$PRIMARY_ROOT" != "$TARGET" \
+          && -f "$PRIMARY_ROOT/.claude/skills/repo/.install-local.json" ]]; then
+      SOURCE_ROOT="$(json_string "$PRIMARY_ROOT/.claude/skills/repo/.install-local.json" source)"
+      [[ -n "$SOURCE_ROOT" ]] && SOURCE_ORIGIN="sidecar in primary checkout ($PRIMARY_ROOT)"
+    fi
+  fi
 fi
 
 if [[ -z "$SOURCE_ROOT" ]]; then
   # This is exactly the repo#96 signature /repo:update-tools reports: installed
   # here once, but the machine-local pointer is gone (typically deleted by
   # pulling a commit that untracked it).
-  die "Source clone unknown: no --source given, no $SIDECAR, and no legacy inline 'source' in install-metadata.json.
+  die "Source clone unknown: no --source given, no $SIDECAR, no legacy inline 'source' in install-metadata.json, and no sidecar in a primary checkout (when run from a linked worktree).
        Pass --source /path/to/repo-skills, or re-run that clone's install.sh once to regenerate the sidecar."
 fi
 
@@ -283,6 +322,31 @@ if [[ -f "$SOURCE_ROOT/lib/gitignore-check.sh" ]]; then
   GITIGNORE_CHECK_AVAILABLE=true
 fi
 
+# The repo-owned pin list — requirement C10, shared with install.sh so the two
+# writers cannot disagree about which paths are the consumer's.
+#
+# Soft-sourced like the two above, with ONE difference that matters: if this
+# source clone predates the lib but the target HAS a non-empty pin list, we
+# refuse the run instead of degrading. Every other soft-source degrades toward
+# "refresh what we can", which is strictly better than refusing; this one would
+# degrade toward silently overwriting files the consumer declared theirs, which
+# is worse than doing nothing at all and is precisely the failure repo#511 fixed.
+if [[ -f "$SOURCE_ROOT/lib/resync-ignore.sh" ]]; then
+  # shellcheck source=../../lib/resync-ignore.sh
+  source "$SOURCE_ROOT/lib/resync-ignore.sh"
+  resync_ignore_load "$TARGET"
+elif [[ -s "$TARGET/.claude/skills/repo/resync-ignore" ]]; then
+  die "$TARGET/.claude/skills/repo/resync-ignore declares repo-owned paths, but $SOURCE_ROOT/lib/resync-ignore.sh
+       is missing — that clone predates the pin list and would overwrite every pinned file.
+       Pull that clone (or pass --source /path/to/a/current/repo-skills) and retry. Nothing was written."
+else
+  # No lib and no pins: define the two predicates as constant-false so the call
+  # sites below need no availability branch of their own.
+  RESYNC_IGNORE_REL=".claude/skills/repo/resync-ignore"
+  resync_ignore_is_pinned() { return 1; }
+  resync_ignore_warn_dead_pins() { return 0; }
+fi
+
 # The CLAUDE.md marker-block surgery primitive (repo#38) — the only sanctioned
 # way to touch the REPO-SKILLS block, shared with install.sh/uninstall.sh.
 # Soft-sourced like the two above: an older source clone that predates this
@@ -297,6 +361,8 @@ fi
 
 VERSION="$(cat "$SOURCE_ROOT/VERSION" 2>/dev/null || echo unknown)"
 COMMIT="$(git -C "$SOURCE_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# The release tag HEAD sits exactly on, if any (repo#669); empty otherwise.
+TAG="$(git -C "$SOURCE_ROOT" describe --tags --exact-match --match 'v[0-9]*' HEAD 2>/dev/null || true)"
 # The install-date token is stamped once, at install time. Re-deriving it as
 # "today" would make every rendered file differ on every calendar day, turning a
 # no-op resync into permanent phantom drift — so reuse the recorded install date
@@ -314,6 +380,29 @@ INSTALLED_VERSION="$(json_string "$METADATA" version)"
 DEV_INSTALL="$(json_bool "$METADATA" dev)"
 FILTERED="$(json_bool "$METADATA" filtered)"
 
+# guardHookInstalled (repo#490): whether install.sh actually copied
+# hooks/repo/guard-destructive.sh, or deferred to a guard some OTHER tool
+# already wired into .claude/settings.json. A metadata file written before this
+# field existed has none — default to true, matching what every install before
+# repo#490 actually did, so an old install's guard keeps being refreshed rather
+# than silently vanishing on the next resync.
+GUARD_HOOK_INSTALLED="$(json_bool "$METADATA" guardHookInstalled)"
+[[ -n "$GUARD_HOOK_INSTALLED" ]] || GUARD_HOOK_INSTALLED=true
+
+# guardHook (repo#557): the operator's explicit guard POLICY, distinct from the
+# outcome above. "disabled" (from `install.sh --no-guard`) means the guard is
+# never refreshed or re-added here, whatever guardHookInstalled says, and the
+# policy is carried through both metadata re-stamps below so a resync can never
+# silently drop the opt-out. Absent (every install without the opt-out, and all
+# legacy metadata) means no policy: fall back to guardHookInstalled exactly as
+# before. Only "disabled" is meaningful; any other value is ignored.
+GUARD_POLICY="$(json_string "$METADATA" guardHook)"
+if [[ "$GUARD_POLICY" == disabled ]]; then
+  GUARD_HOOK_INSTALLED=false
+else
+  GUARD_POLICY=""
+fi
+
 # A layout bump means destinations moved or a metadata field changed meaning —
 # things a pure file refresh cannot fix. Warn loudly and keep going (the refresh
 # is still an improvement over stale files) rather than refusing outright.
@@ -330,15 +419,25 @@ fi
 # ---------------------------------------------------------------------------
 PLAN_SRC=(); PLAN_DST=(); PLAN_EXEC=(); PLAN_XFORM=()
 
-plan() {  # <source-rel> <dest-rel> <exec:0|1> [transform: render|codex-skill]
+plan() {  # <source-rel> <dest-rel> <exec:0|1> [transform: render|codex-skill|codex-command]
   PLAN_SRC+=("$1"); PLAN_DST+=("$2"); PLAN_EXEC+=("$3"); PLAN_XFORM+=("${4:-render}")
 }
 
 plan "skills/repo/SKILL.md"                 ".claude/skills/repo/SKILL.md"                    0
-plan "hooks/repo/guard-destructive.sh"      ".claude/skills/repo/hooks/guard-destructive.sh"  1
+# Only planned when the recorded install decision says the guard was actually
+# installed (repo#490) — a target that deferred to another tool's guard at
+# install time (GUARD_HOOK_INSTALLED=false) never had this file, and a resync
+# must not start adding it: nothing in that target's settings.json would ever
+# run a second copy, and a hand-deleted or never-installed file must stay
+# absent across resyncs, same as any other deliberate install-time decision
+# (compare the FILTERED handling for `commands`, right below).
+if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
+  plan "hooks/repo/guard-destructive.sh"      ".claude/skills/repo/hooks/guard-destructive.sh"  1
+fi
 plan "hooks/repo/session-start-handoff.sh"  ".claude/skills/repo/hooks/session-start-handoff.sh" 1
-plan "scripts/repo/repo-remote.sh"          ".claude/skills/repo/scripts/repo-remote.sh"      1
 plan "scripts/repo/repo-scrub-forks.sh"     ".claude/skills/repo/scripts/repo-scrub-forks.sh" 1
+plan "scripts/repo/repo-org-policy.py"      ".claude/skills/repo/scripts/repo-org-policy.py" 1
+plan "scripts/repo/repo-optimize-ci.py"     ".claude/skills/repo/scripts/repo-optimize-ci.py" 1
 
 # Which commands belong to this install. A `--skills=` install is a deliberate
 # subset, so widening it here would install commands the operator declined; an
@@ -367,14 +466,19 @@ done <<<"$COMMANDS"
 # The Codex surface, when this install actually has one (see the header). The
 # SKILL.md is emitted by the same lib/codex-skill.sh function install.sh used, so
 # an untouched install reports "unchanged" rather than phantom drift; the
-# references/ files are ordinary rendered copies of the command procedures.
+# legacy references/ directory is migrated away (repo#676).
 CODEX_ROOT=""
 if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
   CODEX_ROOT="$TARGET/$CODEX_SKILL_REL"
   plan "skills/repo/SKILL.md" "$CODEX_SKILL_REL/SKILL.md" 0 codex-skill
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
-    plan "commands/repo/$cmd.md" "$CODEX_REFERENCES_REL/$cmd.md" 0
+    # Per-command skills (repo#676). A repo-<verb> dir someone else authored
+    # (SKILL.md present, no marker) is never planned, so never overwritten.
+    _cmd_dir="$(codex_command_skill_rel "$cmd")"
+    if [[ ! -f "$TARGET/$_cmd_dir/SKILL.md" ]] || codex_skill_is_managed "$TARGET/$_cmd_dir/SKILL.md"; then
+      plan "commands/repo/$cmd.md" "$_cmd_dir/SKILL.md" 0 codex-command
+    fi
   done <<<"$COMMANDS"
 fi
 
@@ -386,7 +490,7 @@ plan "scripts/repo/resync-installed.sh" ".claude/skills/repo/scripts/resync-inst
 # ---------------------------------------------------------------------------
 # Apply (or, under --dry-run, evaluate) the plan.
 # ---------------------------------------------------------------------------
-N_CREATED=0; N_UPDATED=0; N_UNCHANGED=0; N_SKIPPED=0; N_FAILED=0
+N_CREATED=0; N_UPDATED=0; N_UNCHANGED=0; N_SKIPPED=0; N_PINNED=0; N_FAILED=0
 FAILED_PATHS=()
 SCRATCH=""
 cleanup() { [[ -n "$SCRATCH" && -d "$SCRATCH" ]] && rm -rf "$SCRATCH"; }
@@ -402,12 +506,22 @@ report() {  # <verb> <colour> <dest-rel> [detail]
 emit() {
   case "$2" in
     codex-skill) codex_skill_render "$1" "$COMMANDS" ;;
+    codex-command) codex_command_skill_render "$1" ;;
     *)           render <"$1" ;;
   esac
 }
 
 sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   local src="$SOURCE_ROOT/$1" dst="$TARGET/$2" is_exec="$3" xform="$4" tmp dstdir
+
+  # The C10 pin check runs FIRST, ahead of even the missing-source check: a pin
+  # is a statement about the destination, so it must hold whether or not the
+  # source still exists. That also makes "a pinned path upstream has since
+  # retired" a clean `pinned` line rather than a confusing `skipped (no
+  # counterpart in source)` one.
+  if resync_ignore_is_pinned "$2"; then
+    N_PINNED=$((N_PINNED + 1)); report "pinned" "$YELLOW" "$2" "repo-owned via $RESYNC_IGNORE_REL"; return
+  fi
 
   if [[ ! -f "$src" ]]; then
     N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$2" "no counterpart in source"; return
@@ -513,7 +627,7 @@ sync_claude_md_block() {
   # only $VERSION is expected to actually differ run to run.
   {
     echo "$MARKER_BEGIN"
-    echo "This repository has [Repo Skills](https://github.com/rjwalters/repo) v$VERSION installed —"
+    echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
     echo "general repository hygiene and environment commands invoked as \`/repo:<command>\`. Run"
     echo "\`/repo:help\` for the command list, or see \`.claude/skills/repo/SKILL.md\` for the full"
     echo "guide. Hygiene commands apply safe, reversible fixes by default and report each"
@@ -579,6 +693,9 @@ sync_claude_md_block() {
 info "Repo Skills resync: $SOURCE_ROOT ($VERSION @ $COMMIT) → $TARGET"
 say "  installed: ${INSTALLED_VERSION:-unknown}   source resolved from: $SOURCE_ORIGIN"
 [[ "$DRY_RUN" == true ]] && info "Dry run — nothing in $TARGET will be written."
+if [[ "$GUARD_POLICY" == disabled ]]; then
+  info "Destructive-command guard disabled (\"guardHook\": \"disabled\" in install-metadata.json) — guard-destructive.sh is not refreshed."
+fi
 if [[ "$DEV_INSTALL" == "true" ]]; then
   info "This is a --dev install: the surfaces are symlinks into the source clone, so edits are already live."
 fi
@@ -596,13 +713,91 @@ while [[ $i -lt ${#PLAN_SRC[@]} ]]; do
   i=$((i + 1))
 done
 
+# Legacy umbrella references/ (pre-#676): redundant with the repo-<verb> skills.
+# Removed only while repo/SKILL.md is marker-managed (CODEX_ROOT implies that).
+if [[ -f "$SOURCE_ROOT/lib/retired-files.sh" ]]; then
+  # shellcheck source=../../lib/retired-files.sh
+  source "$SOURCE_ROOT/lib/retired-files.sh"
+fi
+if [[ -n "$CODEX_ROOT" && -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
+  if [[ -n "${RETIRED_CODEX_REFERENCE:-}" ]] &&
+     [[ -e "$TARGET/$RETIRED_CODEX_REFERENCE" || -L "$TARGET/$RETIRED_CODEX_REFERENCE" ]] &&
+     resync_ignore_is_pinned "$RETIRED_CODEX_REFERENCE"; then
+    N_PINNED=$((N_PINNED + 1))
+    report "pinned" "$YELLOW" "$RETIRED_CODEX_REFERENCE" "repo-owned via $RESYNC_IGNORE_REL"
+    _legacy_verb=removed
+    [[ "$DRY_RUN" != true ]] || _legacy_verb="would drop"
+    while IFS= read -r _legacy_reference; do
+      report "$_legacy_verb" "$YELLOW" "$_legacy_reference" "pre-#676 layout; now the repo-<verb> skills"
+    done < <(codex_migrate_references "$TARGET" "${RETIRED_CODEX_REFERENCE##*/}" "$DRY_RUN")
+  elif [[ "$DRY_RUN" == true ]]; then
+    report "would drop" "$YELLOW" "$CODEX_REFERENCES_REL/" "pre-#676 layout; now the repo-<verb> skills"
+  else
+    codex_migrate_references "$TARGET" >/dev/null
+    report "removed" "$YELLOW" "$CODEX_REFERENCES_REL/" "pre-#676 layout; now the repo-<verb> skills"
+  fi
+fi
+
+# Stale per-command Codex skills (repo#676): a marker-managed repo-<verb>/ whose
+# verb is no longer in this install's command set (a filtered install, or a verb
+# retired upstream) is removed. Unmarked directories are someone else's and stay.
+if [[ -n "$CODEX_ROOT" ]]; then
+  for _d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
+    _d="${_d%/}"
+    [[ -d "$_d" ]] || continue
+    [[ "$_d" == "$CODEX_ROOT" ]] && continue
+    codex_skill_is_managed "$_d/SKILL.md" || continue
+    # The retirement list owns this path, including its repo-owned pin.
+    [[ "${_d#"$TARGET"/}" == "${RETIRED_CODEX_SKILL_DIR:-}" ]] && continue
+    _verb="${_d##*/}"; _verb="${_verb#"$CODEX_COMMAND_SLUG_PREFIX"}"
+    grep -qxF "$_verb" <<<"$COMMANDS" && continue
+    if [[ "$DRY_RUN" == true ]]; then
+      report "would drop" "$YELLOW" "${_d#"$TARGET"/}/" "verb not in this install"
+    else
+      rm -rf -- "$_d"
+      report "removed" "$YELLOW" "${_d#"$TARGET"/}/" "verb not in this install"
+    fi
+  done
+fi
+
+# Retired files (repo#765): paths this tool installed under fixed names and no
+# longer ships (lib/retired-files.sh) are removed by name — the one exception to
+# "never uninstalls", because they are ours, not the consumer's. Pins are honored.
+N_RETIRED=0
+if declare -F retire_installed_files >/dev/null; then
+  _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
+  if codex_skill_is_managed "$TARGET/$_retired_skill" && resync_ignore_is_pinned "$_retired_skill"; then
+    N_PINNED=$((N_PINNED + 1))
+    report "pinned" "$YELLOW" "$_retired_skill" "repo-owned via $RESYNC_IGNORE_REL"
+  fi
+  _retired_status=0
+  _failures_before_retirement="$N_FAILED"
+  _retired_output="$(retire_installed_files "$TARGET" "$DRY_RUN")" || _retired_status=$?
+  while IFS=$'\t' read -r _v _p; do
+    case "$_v" in
+      failed)
+        N_FAILED=$((N_FAILED + 1))
+        FAILED_PATHS+=("$_p (retirement failed)")
+        report "FAILED" "$RED" "$_p" "cannot remove retired path"
+        ;;
+      "would drop"|removed)
+        N_RETIRED=$((N_RETIRED + 1))
+        report "$_v" "$YELLOW" "$_p" "retired"
+        ;;
+    esac
+  done <<<"$_retired_output"
+  if [[ "$_retired_status" -ne 0 && "$N_FAILED" -eq "$_failures_before_retirement" ]]; then
+    die "Retirement failed before any path status was reported."
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # Report what was LEFT ALONE. This is the visible half of "never uninstalls":
 # an installed file with no source counterpart is named, not removed.
 # ---------------------------------------------------------------------------
 ORPHANS=()
 ORPHAN_DIRS=("$TARGET/.claude/commands/repo" "$SKILL_ROOT" "$SKILL_ROOT/hooks" "$SKILL_ROOT/scripts")
-[[ -n "$CODEX_ROOT" ]] && ORPHAN_DIRS+=("$CODEX_ROOT" "$CODEX_ROOT/references")
+[[ -n "$CODEX_ROOT" ]] && ORPHAN_DIRS+=("$CODEX_ROOT")
 for d in "${ORPHAN_DIRS[@]}"; do
   [[ -d "$d" ]] || continue
   for f in "$d"/*; do
@@ -610,6 +805,11 @@ for d in "${ORPHAN_DIRS[@]}"; do
     rel="${f#"$TARGET"/}"
     case "$rel" in
       .claude/skills/repo/install-metadata.json|.claude/skills/repo/.install-local.json|.claude/skills/repo/config.json) continue ;;
+      # The C10 pin list is consumer-authored bookkeeping that lives inside the
+      # tool root by design (same as Loom's `.loom/resync-ignore`). It has no
+      # source counterpart and never will, so reporting it as "left alone" every
+      # run would train the reader to ignore that section.
+      .claude/skills/repo/resync-ignore) continue ;;
       .agents/skills/repo/install-metadata.json) continue ;;
     esac
     known=false
@@ -626,6 +826,12 @@ if [[ ${#ORPHANS[@]} -gt 0 ]]; then
   say "  left alone (no source counterpart — resync never removes files):"
   for o in "${ORPHANS[@]}"; do say "    $o"; done
 fi
+
+# Every planned destination has now been offered to the C10 pin list, so any
+# entry that matched nothing is dead and is named rather than left silent (the
+# loom#6515 failure mode: the pin LOOKS installed, does nothing, and the file it
+# was meant to protect is clobbered anyway).
+resync_ignore_warn_dead_pins
 
 # ---------------------------------------------------------------------------
 # C9 sweep: warn (never fail) about any installed file now hidden by the
@@ -650,10 +856,25 @@ fi
 # sidecar — putting it in the tracked file is exactly the C5 violation this
 # contract exists to prevent.
 # ---------------------------------------------------------------------------
+# policy_kept <staged-file> — false when the operator's guard opt-out (repo#557)
+# would be lost by this re-stamp. Only possible with a source clone whose
+# lib/metadata.sh predates the `guardHook` field and silently ignores the extra
+# argument; keeping the old metadata is strictly better than quietly turning a
+# deliberate opt-out back into the default on the next install.sh run.
+policy_kept() {
+  [[ "$GUARD_POLICY" != disabled ]] || grep -q '"guardHook"' "$1"
+}
+
 stamp_metadata() {
   local tmp
   tmp="$(mktemp "$SKILL_ROOT/.install-metadata.XXXXXX")" || { warn "Could not stage install-metadata.json — version stamp skipped"; return; }
-  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" >"$tmp"
+  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"
+  if ! policy_kept "$tmp"; then
+    rm -f "$tmp"
+    warn "$SOURCE_ROOT/lib/metadata.sh cannot record \"guardHook\": \"disabled\" — metadata left as is so the"
+    warn "guard opt-out is not lost. Pull that source clone and resync again."
+    return
+  fi
   mv -f "$tmp" "$METADATA" 2>/dev/null || { rm -f "$tmp"; warn "Could not update install-metadata.json — version stamp skipped"; }
 
   # The Codex surface carries its own copy of the same tracked metadata (same
@@ -661,7 +882,8 @@ stamp_metadata() {
   # keep claiming the version it was installed at.
   [[ -n "$CODEX_ROOT" && -f "$CODEX_ROOT/install-metadata.json" ]] || return 0
   tmp="$(mktemp "$CODEX_ROOT/.install-metadata.XXXXXX")" || { warn "Could not stage $CODEX_SKILL_REL/install-metadata.json — version stamp skipped"; return; }
-  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" >"$tmp"
+  metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"
+  policy_kept "$tmp" || { rm -f "$tmp"; return 0; }
   mv -f "$tmp" "$CODEX_ROOT/install-metadata.json" 2>/dev/null \
     || { rm -f "$tmp"; warn "Could not update $CODEX_SKILL_REL/install-metadata.json — version stamp skipped"; }
 }
@@ -676,7 +898,7 @@ stamp_sidecar() {
   mv -f "$tmp" "$SIDECAR" 2>/dev/null || { rm -f "$tmp"; warn "Could not update the sidecar — last_resync not recorded"; }
 }
 
-CHANGED=$((N_CREATED + N_UPDATED))
+CHANGED=$((N_CREATED + N_UPDATED + N_RETIRED))
 
 if [[ "$DRY_RUN" != true && "$N_FAILED" -eq 0 ]]; then
   stamp_metadata
@@ -684,6 +906,11 @@ if [[ "$DRY_RUN" != true && "$N_FAILED" -eq 0 ]]; then
 fi
 
 SUMMARY="$(printf '%s synced, %s added, %s unchanged, %s skipped' "$N_UPDATED" "$N_CREATED" "$N_UNCHANGED" "$N_SKIPPED")"
+# Only when there are pins: a `0 pinned` on every run in every repo that has no
+# pin list is noise, and --quiet exists precisely because this one line is all a
+# fleet-wide driver reads.
+[[ "$N_PINNED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_PINNED pinned"
+[[ "$N_RETIRED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_RETIRED retired"
 [[ "$N_FAILED" -gt 0 ]] && SUMMARY="$SUMMARY, $N_FAILED FAILED"
 say ""
 

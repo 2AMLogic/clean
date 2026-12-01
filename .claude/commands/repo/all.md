@@ -17,9 +17,9 @@ umbrella command
 commands in a deliberate order, applying each one's safe fixes by default and
 keeping the same safety gates on destructive steps that each uses on its own.
 
-It deliberately does **not** launch cloud dev sessions ([[remote]]) — that
-provisions paid infrastructure and is never part of a routine hygiene pass. And
-it only ever runs [[deps]]' read-only half (`--check`): scaffolding Dependabot
+It deliberately does **not** run the environment-provisioning commands
+([[browser]], [[sudo]], [[host-optimize]]) — those change the machine, not the
+repo, and are never part of a routine hygiene pass. And it only ever runs [[deps]]' read-only half (`--check`): configuring dependency automation
 config, flipping repository flags, and merging bot PRs all stay behind
 `/repo:deps`' own confirmations.
 
@@ -120,9 +120,16 @@ current=$(git symbolic-ref --short HEAD 2>/dev/null) || current=""
 git fetch origin --quiet
 default=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
 
+# Cleanliness is three-valued. A failed `git status` prints nothing, which
+# `[ -z "$(...)" ]` would read as clean, so capture the exit code separately.
+rc=0; wt_status=$(git status --porcelain 2>/dev/null) || rc=$?
+if [ "$rc" -ne 0 ]; then wt_clean=unknown
+elif [ -z "$wt_status" ]; then wt_clean=yes
+else wt_clean=no; fi
+
 eligible=no
 if [ -n "$current" ] && [ -n "$default" ] && [ "$current" != "$default" ] \
-   && [ -z "$(git status --porcelain)" ]; then
+   && [ "$wt_clean" = yes ]; then
   # "Fully pushed" = HEAD has an upstream AND is not ahead of it.
   if git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
     ahead_of_upstream=$(git rev-list --count '@{u}..HEAD')
@@ -143,7 +150,7 @@ fi
 # never also set eligible=yes.
 diverged_on_default=no
 if [ -n "$current" ] && [ -n "$default" ] && [ "$current" = "$default" ] \
-   && [ -z "$(git status --porcelain)" ]; then
+   && [ "$wt_clean" = yes ]; then
   ahead_of_origin_default=$(git rev-list --count "origin/$default..HEAD")
   behind_origin_default=$(git rev-list --count "HEAD..origin/$default")
   if [ "$ahead_of_origin_default" -gt 0 ] && [ "$behind_origin_default" -gt 0 ]; then
@@ -159,7 +166,7 @@ switch could lose work or fail:
 |---|---|
 | On a branch (not detached), and it isn't already the default | Nothing to switch to; a detached HEAD has no upstream to reason about |
 | `origin/HEAD` resolves to a default branch | Without it there is no defensible switch target — leave the order alone. The fetch above runs first so a stale copy is refreshed in time; a repo that has never had `origin/HEAD` set locally at all (some `--single-branch` clones) needs a one-off `git remote set-head origin --auto`, and stays a no-op until then |
-| Working tree clean (`git status --porcelain` empty) | A dirty tree would have to be stashed to switch, and this run ends on the default branch, so there is no natural point to pop it back |
+| Working tree clean (`git status --porcelain` exits 0 **and** is empty) | A dirty tree would have to be stashed to switch, and this run ends on the default branch, so there is no natural point to pop it back. A `git status` that exits non-zero is `unknown`, not clean: fail closed and treat it as not eligible |
 | Branch **has an upstream** and is **0 commits ahead of it** | This is the literal "no unpushed commits". A branch that was **never pushed** has no upstream and is **not** eligible — treat it exactly like unpushed commits |
 | Branch is behind `origin/<default>` by at least one commit | If it isn't behind, the checkout is already current and switching buys nothing |
 | **Already on the default branch, and diverged from `origin/<default>`** (ahead **and** behind) | Not part of `eligible` — `current != default` already excludes it above — but not a silent no-op either. It fails this table's first row and is handled separately as `diverged_on_default`, below |
@@ -203,6 +210,24 @@ nothing, and run the remaining stages exactly as before, with Reset in full at
 the end. Unpushed work on the working branch, a dirty tree, and an
 already-on-default-but-merely-behind run all land here, and none of them
 behave any differently than they did before this check existed.
+
+**One narrow exception to "say nothing": a dirty tree in a Loom-managed repo.**
+There, a dirty primary checkout is not merely a tree this stage declines to
+switch — it is a tree other processes actively rewrite. A sweep runs
+`check-main-clean.sh --quarantine`, which stashes the primary clone's entire
+uncommitted delta (labelled `loom-quarantine: run=<sweep-id> issue=<N>`) to give
+its worktrees a clean base, regardless of which branch that delta sits on. That
+is a finding rather than a fix, so — like `diverged_on_default` above — it does
+not need permission to say, and it changes nothing about eligibility:
+
+```
+Reset: not eligible for early switch — tree dirty; Loom-managed repo, so uncommitted work here can be quarantined by a sweep mid-run
+```
+
+Say it once, here, so the Docs stage's choice of where to put its fixes (stage 4)
+reads as a consequence rather than a surprise. Detect the same way [[docs]] does
+(`.loom/` root with `worktrees/`, or a running `loom-daemon`, and not already
+inside a `.loom-managed` worktree); in any other repo this line never appears.
 
 **If `diverged_on_default=yes`**, this is the shape this issue exists for: the
 checkout is already on the default branch, so there is no branch to switch
@@ -272,6 +297,19 @@ prose, out-of-date command/feature tables, CHANGELOG drift), README structure,
 and internal cross-references. This is the explicit, named home for the doc
 fixes the audit surfaced — apply the ones the user approves.
 
+**Report where those fixes landed, not only that they were applied.** In a
+Loom-managed repo [[docs]] picks a destination up front — its "Loom-managed
+repo: land fixes where a sweep cannot take them" step: a commit in a dedicated
+issue worktree, a commit on a `chore/repo-hygiene-<date>` branch plus a PR when
+the default branch is PR-protected, a commit on an otherwise-clean current
+branch, or uncommitted plus an explicit quarantine warning. [[gitignore]] and
+[[links]] point at that same canonical ladder, so the one choice governs the
+rule fixes stage 1 applied and any link fixes made here. Carry that destination
+into this stage's line and into the final summary — a branch or worktree name
+when the fixes were committed,
+`uncommitted, at risk` when they were not. In a repo that is not Loom-managed
+there is no destination to name and the line is exactly what it always was.
+
 ### 5. Tidy (see [[tidy]])
 
 Inventory filesystem clutter — build artifacts, caches, temp files, empty dirs
@@ -291,44 +329,41 @@ Two currency checks run here, both report-first.
 **Installed tool packages** (see [[update-tools]]): check Loom, Anvil, Repo
 itself, … against their sources. Report what's behind and offer to update.
 
-**Third-party dependencies** (see [[deps]]): run the report-only form,
-`[[deps]] --check`. Report three independent items — never collapsed into one
-"Dependabot: on":
+**Third-party dependencies** (see [[deps]]): run `[[deps]] --check`. Report the
+installed organization policy/source, detected provider (Dependabot by
+default; Renovate if opted in, or intentional mixed coverage), config/app
+status, vulnerability alerts, **open Dependabot alerts by severity**, security
+PR ownership, cooldown and automerge policy, and open dependency PRs.
+These are independent states: an intentionally disabled Dependabot security-PR
+flag is expected only when an opted-in Renovate owns fixes. Missing Dependabot
+config does not mean automation is absent.
 
-- whether `.github/dependabot.yml` is present (that file governs **version**
-  updates only),
-- the repo-level **security-updates** flag — report it **UNKNOWN (needs
-  admin)**, not `disabled`, when the token can't read the setting, exactly as
-  [[deps]] does; "can't see it" and "it's off" are different answers,
-- the **count of open Dependabot PRs**, split into how many are real forward
-  majors and how many are **stale** — proposing a version the manifest on the
-  base branch already satisfies (or exceeds). [[deps]]' stale check does this
-  comparison; a stale PR is never counted as a major and is **never** presented
-  here as pending upgrade work. This split matters right after a bulk-update
-  merge — the exact moment someone runs `/repo:all` to confirm the repo is
-  clean — because Dependabot's still-open PRs from a pre-merge scan are stale,
-  and reporting them as majors is a false upgrade-pressure signal.
+**The alerting flag and the open-alert count are different findings — carry
+both.** `alerts ON` means detection is enabled, not that nothing is detected;
+[[deps]] step 1 reads `GET repos/OWNER/REPO/dependabot/alerts?state=open`
+separately for exactly that reason, and reports `UNKNOWN` (never `0 open`)
+when the token cannot read it. Carry its count, severity breakdown, and the
+count of alerts with **no open fix PR** into this stage's line and the final
+summary. A sweep that reported only the flag and the open-PR counts is how a
+`Deps:` line reads clean on a repo with open vulnerabilities (issue #551): the
+alerts whose fix is blocked by a lockfile pin or an override never produce a
+PR, so no PR count can stand in for them.
 
-Those counts — open, real majors, stale — are all `/repo:all` needs. Computing
-the stale count requires [[deps]]' cheap per-PR manifest comparison (base-branch
-manifest vs. the PR's target), but the rest of the per-PR classification table
-(ecosystem, CI status, diff notes) stays with `/repo:deps --review`, which is a
-separate, confirm-gated activity.
+Summarize open PRs as real forward majors, other pending work, and genuinely
+stale PRs. Use [[deps]]' base-manifest **and lockfile** comparison; a permissive
+manifest range alone cannot establish that a lockfile security update is stale.
+Full diff/CI triage remains with `/repo:deps --review`.
 
-Only `--check` runs from here. `/repo:all` **never** scaffolds
-`.github/dependabot.yml`, **never** flips a repository flag, and **never**
-merges a Dependabot PR. Those are [[deps]]' always-confirm-first actions and
-stay out of the sweep entirely — if any of them is warranted, say so and let
-the user run `/repo:deps` themselves. Under `--ask` this half is unchanged;
-it is already report-only, so there is nothing to confirm.
+**A repo with no workflows gets a `no CI` clause on the line, not a bare PR
+count.** [[deps]] step 8 reports CI as `none` there and substitutes a local
+check of each merge candidate's head; the `Deps:` line has to say so, because
+`3 open PRs (0 majors)` otherwise reads as three PRs that passed checks the
+repo does not have.
 
-Dependabot is a GitHub feature, and [[deps]] refuses to run against another
-forge. So if `origin` is not a GitHub remote, skip this half, report it on its
-own line, and continue — it never fails the stage or the run:
-
-```
-Deps: check skipped (not a GitHub remote)
-```
+This stage is always report-only, including under `--ask`: it does not deploy
+organization policy, change client files/settings, or merge PRs. Refer policy
+drift to [[org-policy]] and client adoption to [[deps]]. If origin is not GitHub,
+report `Deps: check skipped (not a GitHub remote)` and continue the sweep.
 
 ### 7. Reset (see [[reset]])
 
@@ -364,9 +399,9 @@ Scrub:        1 at HEAD deferred (identity: docs/runbook.md:41); 63 history-only
 Docs:         2 fixed (README table, CHANGELOG entry), 1 deferred: docs/analysis/ missing README
 Tidy:         freed 240 MB (build/, .cache/, 3 empty dirs)
 Tools:        Anvil updated 1.4.0 → 1.5.1; Loom current
-Deps:         dependabot.yml present, security updates OFF, 3 open PRs (0 majors, 2 stale — already satisfied by manifest)
+Deps:         Dependabot, org policy current, alerts ON, 2 open alerts (1 high, 1 medium — 1 with no open fix PR), security PRs: Dependabot, cooldown 14d, automerge OFF, 3 open PRs (0 majors, 2 stale)
 Reset:        on main (up to date), tree clean, 4 branches deleted, 1 stash kept
-Skipped:      remote (never part of /repo:all); deps install/review (confirm-first — run /repo:deps); scrub --deep/--owner/--forks (run /repo:scrub)
+Skipped:      browser/sudo/host-optimize (never part of /repo:all); deps install/review (confirm-first — run /repo:deps); scrub --deep/--owner/--forks (run /repo:scrub)
 ```
 
 List anything intentionally left behind — deferred findings, tracked orphans
@@ -375,6 +410,29 @@ state the repo is in. Tracked orphans are named individually rather than
 counted: the whole point of deferring one is that the user has to decide about
 that specific file later, and a bare `2 orphans deferred` sends them back to
 re-run the audit to find out which.
+
+The `Deps:` line carries an **open-alert clause in every run**, in one of these
+forms — never silently dropped, because an absent clause is indistinguishable
+from "nothing is vulnerable":
+
+```
+Deps:         …, alerts ON, 0 open alerts, security PRs: …
+Deps:         …, alerts ON, 2 open alerts (1 high, 1 medium — 1 with no open fix PR), security PRs: …
+Deps:         …, alerts ON, open alerts UNKNOWN (needs security_events read), security PRs: …
+Deps:         …, alerts OFF, open alerts n/a (alerts disabled), security PRs: …
+```
+
+When the repo has no workflows, the PR clause carries `no CI` the same way —
+a PR count without it reads as checked PRs, and there were no checks:
+
+```
+Deps:         …, 3 open PRs (2 majors, no CI — local checks substituted; add a workflow)
+```
+
+Name the uncovered packages in the line itself when there are only one or two
+(`1 with no open fix PR: lodash (npm) → 4.17.21`); with more, carry the count
+here and leave the per-package table to the stage output, the same way tracked
+orphans are named individually above. `UNKNOWN` is never rendered as `0`.
 
 When stage 2's early sync-and-switch ran, the `Reset:` line still carries the
 pruning half's outcome — branches, worktrees, and stashes reviewed — and notes
@@ -387,6 +445,36 @@ Reset:        synced early (feature/x → main, was 6 behind), tree clean, 4 bra
 
 Never drop the pruning reporting just because the switch moved earlier, and
 never describe the same switch in both places.
+
+### Where the fixes live (Loom-managed repos)
+
+The example above is a repo that is not Loom-managed, so `N fixed` is the whole
+story. In a Loom-managed one it is not: uncommitted edits in the primary
+checkout are quarantined by the next sweep's `check-main-clean.sh --quarantine`
+(stash label `loom-quarantine: run=<sweep-id> issue=<N>`), so `2 fixed` can be
+true when it prints and false ten minutes later. The Docs stage therefore picks
+a destination up front — see [[docs]]' "Loom-managed repo: land fixes where a
+sweep cannot take them", the canonical copy [[gitignore]] and [[links]] point at
+— and **the summary names that destination**:
+
+| Where the fixes landed | Summary line |
+|---|---|
+| Committed in a dedicated issue worktree | `Docs: 2 fixed on feature/issue-448 (worktree .loom/worktrees/issue-448, a1b2c3d)` |
+| Committed on a hygiene branch (PR-protected default) | `Docs: 2 fixed on chore/repo-hygiene-2026-09-30 (worktree .loom/worktrees/repo-hygiene-2026-09-30, a1b2c3d) — main protected; push + PR offered` |
+| Committed on the current branch | `Docs: 2 fixed, committed on main (a1b2c3d)` |
+| Left uncommitted in the primary checkout | `Docs: 2 fixed — uncommitted, at risk` |
+| Not a Loom-managed repo | `Docs: 2 fixed (README table, CHANGELOG entry)` — unchanged |
+
+The same applies to the `Audit:` line when stage 1 applied gitignore rule fixes:
+name where those landed too, on the same four shapes.
+
+The `uncommitted, at risk` row carries the warning [[docs]] prints, once, on its
+own line beneath the summary — it is the one arm where the run ends with work
+that something else may take:
+
+```
+Loom-managed repo: uncommitted doc fixes in the primary checkout can be quarantined by a sweep — commit or stash them now.
+```
 
 ### Re-verify before printing
 
