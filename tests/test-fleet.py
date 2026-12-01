@@ -551,6 +551,50 @@ class Fleet(unittest.TestCase):
             self.assertTrue((r / "vol/pair").is_dir())  # still the parent of registered wt62
             self.assertTrue(ext.is_dir())
 
+    def test_loom_marker_does_not_keep_an_external_worktree(self):
+        git, holder = self.closed_issue_repo()
+        (self.project / ".git/info/exclude").write_text(".loom-managed\n.env\nnode_modules/\n")
+        ext = self.root / "ext"
+        marker = ("# Loom-managed worktree marker\n# Created by .loom/scripts/worktree.sh\n"
+                  "# Issue: 400\n# Branch: feature/issue-400\n")
+
+        def ign(path):
+            return f"ignored file not regenerable: {path}"
+
+        ok = [(ext / "wt400", "external worktree"), (ext / "wt401", "external worktree")]
+        cases = {
+            410: (ext / "wt410", ign(".loom-managed")),      # someone's own file
+            411: (ext / "wt411", ign(".loom-managed")),      # header not on the first line
+            412: (ext / "wt412", ign(".loom-managed")),      # a symlink
+            413: (ext / "wt413", ign("sub/.loom-managed")),  # not at the root
+            414: (ext / "wt414", ign(".env")),               # marker beside real data
+            415: (ext / "wt415", ign(".loom-managed")),      # too large to be the marker
+            416: (ext / "wt416", ign(".loom-managed/")),     # a directory
+        }
+        for n, wt in [(400, ok[0][0]), (401, ok[1][0])] + [(n, c[0]) for n, c in cases.items()]:
+            holder(n, wt)
+        (ok[0][0] / ".loom-managed").write_text(marker)
+        (ok[1][0] / ".loom-managed").write_text("# Loom-managed worktree marker\n")
+        (ok[1][0] / "node_modules/pkg").mkdir(parents=True)
+        (ok[1][0] / "node_modules/pkg/f").write_text("artifact")
+        (cases[410][0] / ".loom-managed").write_text("notes I keep here\n")
+        (cases[411][0] / ".loom-managed").write_text("my notes\n# Loom-managed worktree marker\n")
+        target = self.root / "outside.txt"
+        target.write_text(marker)
+        (cases[412][0] / ".loom-managed").symlink_to(target)
+        (cases[413][0] / "sub").mkdir()
+        (cases[413][0] / "sub/.loom-managed").write_text(marker)
+        (cases[414][0] / ".loom-managed").write_text(marker)
+        (cases[414][0] / ".env").write_text("only copy")
+        (cases[415][0] / ".loom-managed").write_text(marker + "x" * 2000)
+        (cases[416][0] / ".loom-managed").mkdir()
+        (cases[416][0] / ".loom-managed/data").write_text("only copy")
+        data = [cases[410][0] / ".loom-managed", cases[411][0] / ".loom-managed", target,
+                cases[413][0] / "sub/.loom-managed", cases[414][0] / ".env",
+                cases[415][0] / ".loom-managed", cases[416][0] / ".loom-managed/data"]
+        self.backdate(ext)
+        self.assert_kept_with_data(cases, data, removed=ok)
+
     def test_dependency_checkouts_keep_their_host_only_with_local_work(self):
         git, holder, commit = self.hidden_data_repo()
         with (self.project / ".git/info/exclude").open("a") as f:

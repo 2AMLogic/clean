@@ -80,6 +80,8 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
    `.lake` or `.gradle`, and does not sit inside another ignored directory
    (inside an ignored `config/` that holds a committed file, git reports a
    hand-made `config/venv/` as its own record although no pattern names it).
+   The marker file Loom writes into its own worktrees (`.loom-managed` at
+   the worktree root, starting with Loom's header line) is also let through.
    Any other ignored path keeps the worktree, and the
    `Kept` line names the first one: an ignored file, including one inside a
    `venv/` (`venv/.env` under `.env`, or under a whitelist-style `*` / `!*/`

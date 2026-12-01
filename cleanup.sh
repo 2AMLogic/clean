@@ -936,6 +936,21 @@ ignored_path_regenerable() {
     [ "$rc" -eq 1 ]   # 0: parent ignored; above 1: git failed. Both keep.
 }
 
+# Succeeds when ignored record $2 of worktree $1 is the marker Loom writes
+# into every worktree it creates so that cleanup tools know it made them: a
+# small regular file named .loom-managed at the worktree root whose first
+# line is Loom's. Loom rewrites it at will, so it is never the only copy of
+# anything. A file of that name with other content is someone's own.
+loom_marker() {
+    local file="$1/.loom-managed" line="" size
+    [ "$2" = .loom-managed ] || return 1
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    size=$(wc -c < "$file" 2>/dev/null) || return 1
+    [ "$size" -le 1024 ] || return 1
+    IFS= read -r line < "$file" 2>/dev/null || return 1
+    [ "$line" = "# Loom-managed worktree marker" ]
+}
+
 # Prints why worktree $1 holds git-ignored content that may be the only copy
 # and succeeds; fails, printing nothing, when every ignored path is regenerable.
 # Matching mode lists an ignored directory once only when a pattern matches the
@@ -952,6 +967,7 @@ unrecoverable_ignored_reason() {
         case "$rec" in
             '!! '*)
                 ! ignored_path_regenerable "$1" "${rec#!! }" || continue
+                ! loom_marker "$1" "${rec#!! }" || continue
                 rec="ignored file not regenerable: ${rec#!! }" ;;
             *) rec="uncommitted changes" ;;
         esac
