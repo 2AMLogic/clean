@@ -55,6 +55,54 @@ clean_project_lake_builds() {
     done
 }
 
+# Build output inside the worktrees this run keeps. A worktree is kept whole
+# while its issue is open or it holds unpushed work, often for months, and
+# the per-project passes never look under the managed worktree roots. What
+# goes here is only what a tool regenerates from a committed manifest:
+# node_modules beside a package.json, a Cargo-tagged target directory, a
+# virtualenv, and Terraform's downloaded providers beside their lock file.
+# Each must be git-ignored, hold no tracked file or repository, be untouched
+# for its threshold at every level, and belong to a checkout with no authored
+# activity in that time and no open handles. Source is never touched.
+clean_worktree_builds() {
+    local project root kind item expected checkout days reason why last="" recent=""
+    local candidates="$CLEAN_EVENT_FILE.candidates"
+    for project in "${PROJECTS[@]}"; do
+        [ -d "$project/.git" ] || continue
+        for root in "$project/.loom/worktrees" "$project/.claude/worktrees"; do
+            [ -d "$root" ] && [ ! -L "$root" ] && [ "$(cd "$root" && pwd -P)" = "$root" ] || continue
+            if ! python3 -B "$SCRIPT_DIR/scripts/build-artifacts.py" worktree-builds "$root" > "$candidates"; then
+                step_failed "$root" "enumerate worktree build output"
+                continue
+            fi
+            while IFS= read -r -d '' kind && IFS= read -r -d '' item &&
+                  IFS= read -r -d '' expected && IFS= read -r -d '' checkout; do
+                case "$kind" in
+                    wt-node) reason="worktree node_modules"; days=$NODE_MODULES_AGE_DAYS ;;
+                    wt-venv) reason="worktree venv"; days=$VENV_AGE_DAYS ;;
+                    wt-cargo) reason="worktree Rust target"; days=$TARGET_AGE_DAYS ;;
+                    wt-providers) reason="worktree Terraform providers"; days=$TARGET_AGE_DAYS ;;
+                    *) continue ;;
+                esac
+                [ -d "$item" ] || continue
+                if why=$(runtime_checkout_reason "$checkout"); then
+                    keep_item "$item" "$why"
+                    continue
+                fi
+                if [ "$checkout|$days" != "$last" ]; then
+                    last="$checkout|$days"
+                    if has_recent_project_activity "$checkout" "$days"; then recent=$PROJECT_ACTIVITY_REASON; else recent=""; fi
+                fi
+                if [ -n "$recent" ]; then
+                    keep_item "$item" "recent worktree activity: $recent"
+                else
+                    remove_item "$item" "$reason" verify_build "$item" "$expected" "$checkout" "$kind" "$days"
+                fi
+            done < "$candidates"
+        done
+    done
+}
+
 # pgrep exits 1 for no matches, and >=2 for an unavailable inspection.
 cargo_may_be_running() {
     local cmd status

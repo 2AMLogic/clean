@@ -138,6 +138,8 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Python caches (__pycache__, .pytest_cache, .ruff_cache) >$PYCACHE_AGE_DAYS days"
     echo "  • Python venvs (root + subdirs) >$VENV_AGE_DAYS days"
     echo "  • Rust target/ dirs (root + monorepo subdirs) >$TARGET_AGE_DAYS days"
+    echo "  • In worktrees that are kept (.loom/worktrees, .claude/worktrees): idle"
+    echo "    node_modules, Cargo targets, venvs and Terraform providers; source stays"
     echo "  • Java/Kotlin build/, .gradle/"
     echo "  • git gc --auto; records of worktrees whose directories are provably gone"
     echo "    (never one on an unmounted volume or behind a symlink)"
@@ -1439,6 +1441,11 @@ PYLINKS
     local why path dir len examined=()
     while IFS=$'\t' read -r why path; do
         [ -n "$path" ] || continue
+        # The path itself, physically, for runtime_checkout_reason.
+        if [ -d "$path" ]; then dir=$(cd "$path" 2>/dev/null && pwd -P) || dir=$path
+        elif dir=$(cd "${path%/*}" 2>/dev/null && pwd -P); then dir="$dir/${path##*/}"
+        else dir=$path; fi
+        RUNTIME_PATHS+="$why"$'\t'"$dir"$'\n'
         for proj in "${PROJECTS[@]}"; do
             case "$path" in "$proj"|"$proj"/*) note_runtime_project "$proj" "$why" ;; esac
         done
@@ -1467,6 +1474,25 @@ runtime_project_reason() {
         [ -n "$proj" ] || continue
         case "$1" in "$proj"|"$proj"/*) echo "$why"; return 0 ;; esac
     done <<< "$RUNTIME_PROJECTS"
+    return 1
+}
+
+# The same question for one checkout $1 under a runtime project's managed
+# worktree roots. A worktree is its own checkout: a program launched from the
+# main checkout (an MCP server, a linked CLI) loads nothing from it, so only a
+# launch path inside the worktree itself makes it runtime. A project kept by
+# name (keepBuildArtifacts, keep_projects) keeps its worktrees too.
+RUNTIME_PATHS=""
+runtime_checkout_reason() {
+    local why path
+    while IFS=$'\t' read -r why path; do
+        [ -n "$path" ] || continue
+        case "$path" in "$1"|"$1"/*) echo "runtime: $why"; return 0 ;; esac
+        case "$why" in
+            mcp|linked) ;;
+            *) case "$1" in "$path"/*) echo "runtime: $why"; return 0 ;; esac ;;
+        esac
+    done <<< "$RUNTIME_PATHS"
     return 1
 }
 
@@ -2582,6 +2608,13 @@ for project in "${PROJECTS[@]}"; do
     fi
 done
 
+echo ""
+
+term_line step "Build output in kept worktrees (idle >$TARGET_AGE_DAYS days)"
+# The project phase finds the projects other programs run in place; a
+# --worktrees-only run has not looked yet.
+[ "$RUN_PROJECTS" = true ] || discover_runtime_projects || true
+clean_worktree_builds
 echo ""
 
 # Clean Loom tmux sessions (loom-*)
