@@ -126,10 +126,10 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  • Docker (containers >24h old, dangling images, unused volumes, build cache)"
     echo "  • Stale /tmp clones (>$TMP_AGE_HOURS h idle, no open handles, no uncommitted/unpushed work;"
     echo "    a linked worktree there also needs every ignored path to be regenerable)"
-    echo "  • Agent scratch directories in ~ and ~/.cache (~/loom-<issue>-<role>[.XXXXXX],"
-    echo "    ~/.cache/loom-<issue>-worktrees.XXXXXX, scratch.home_globs/cache_globs):"
-    echo "    idle >7 days (thresholds.home_scratch_days), no open handles, every git"
-    echo "    tree inside clean and pushed, no other files; worktrees removed via git"
+    echo "  • Agent scratch directories in ~ and ~/.cache (~/loom-<issue>-<slug>[.XXXXXX],"
+    echo "    ~/<workspace-project>-<slug>.XXXXXX, ~/.cache/loom-<issue>-worktrees.XXXXXX,"
+    echo "    scratch.home_globs/cache_globs): idle >7 days (thresholds.home_scratch_days),"
+    echo "    no open handles, every real git tree clean and backed up; worktrees removed via git"
     echo "  • VS Code extension caches"
     echo "  • System logs >30 days old"
     echo ""
@@ -1871,18 +1871,44 @@ echo ""
 # deletes the full clones, then removes the empty directories left (rmdir).
 HOME_SCRATCH_DIGIT='[0123456789]'
 HOME_SCRATCH_LOWER='[abcdefghijklmnopqrstuvwxyz]'
+HOME_SCRATCH_SLUG_CHAR='[0123456789abcdefghijklmnopqrstuvwxyz]'
 HOME_SCRATCH_ALNUM='[0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]'
-HOME_SCRATCH_SHAPE="^loom-$HOME_SCRATCH_DIGIT+-$HOME_SCRATCH_LOWER+(\\.$HOME_SCRATCH_ALNUM{6,16})?\$"
+HOME_SCRATCH_SHAPE="^loom-$HOME_SCRATCH_DIGIT+-$HOME_SCRATCH_LOWER+(-$HOME_SCRATCH_SLUG_CHAR+)*(\\.$HOME_SCRATCH_ALNUM{6,16})?\$"
 CACHE_SCRATCH_SHAPE="^loom-$HOME_SCRATCH_DIGIT+-worktrees\\.$HOME_SCRATCH_ALNUM{6,16}\$"
 # config.py's HOME_DENIED and AUTO_WORKSPACES, compared without case.
 HOME_SCRATCH_DENIED_NAMES=(library documents desktop downloads pictures movies music github projects repos src)
 HOME_SCRATCH_SEEN=""
+HOME_SCRATCH_PROJECT_NAMES=()
+HOME_SCRATCH_WS_PATHS=()
+HOME_SCRATCH_WS_KEYS=()
+
+# Succeeds when basename $1 ends with a genuine mktemp suffix (.<6-16 ASCII
+# alnum chars> that is neither all-lowercase, all-uppercase nor all-digits,
+# matching scripts/scratch.py's mktemp_name check so plain extensions such as
+# .backup or .archive never match).
+home_scratch_is_mktemp() {
+    local name="$1" suffix
+    case "$name" in ?*.*) ;; *) return 1 ;; esac
+    suffix=${name##*.}
+    [[ "$suffix" =~ ^$HOME_SCRATCH_ALNUM{6,16}$ ]] || return 1
+    [[ ! "$suffix" =~ ^$HOME_SCRATCH_LOWER+$ ]] || return 1
+    [[ ! "$suffix" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZ]+$ ]] || return 1
+    [[ ! "$suffix" =~ ^$HOME_SCRATCH_DIGIT+$ ]] || return 1
+    return 0
+}
 
 # Succeeds when name $1 in root kind $2 (home or cache) is a scratch name.
 home_scratch_name_matches() {
-    local name="$1" shape=$HOME_SCRATCH_SHAPE pat
+    local name="$1" shape=$HOME_SCRATCH_SHAPE pat stem proj rest
     [ "$2" = home ] || shape=$CACHE_SCRATCH_SHAPE
     [[ "$name" =~ $shape ]] && return 0
+    if [ "$2" = home ] && home_scratch_is_mktemp "$name"; then
+        stem=${name%.*}
+        for proj in ${HOME_SCRATCH_PROJECT_NAMES[@]+"${HOME_SCRATCH_PROJECT_NAMES[@]}"}; do
+            case "$stem" in "$proj"-?*) rest=${stem#"$proj"-} ;; *) continue ;; esac
+            [[ "$rest" =~ ^$HOME_SCRATCH_SLUG_CHAR+(-$HOME_SCRATCH_SLUG_CHAR+)*$ ]] && return 0
+        done
+    fi
     if [ "$2" = home ]; then
         set -- ${HOME_SCRATCH_GLOBS[@]+"${HOME_SCRATCH_GLOBS[@]}"}
     else
@@ -1892,6 +1918,291 @@ home_scratch_name_matches() {
         # Unquoted on purpose: a glob match against the name only.
         [[ "$name" == $pat ]] && return 0
     done
+    return 1
+}
+
+# Canonical comparison key for a git remote URL or local repository path ($1,
+# resolved relative to $2 when local). Network URLs map host/owner/repo across
+# ssh/https/git forms; local directories map to their physical path.
+home_scratch_remote_key() {
+    local raw="$1" base="${2:-/}" u host_path dir
+    [ -n "$raw" ] || return 1
+    case "$raw" in
+        file:///*) raw=${raw#file://} ;;
+    esac
+    case "$raw" in
+        https://?*|http://?*|ssh://?*|git://?*)
+            u=${raw#*://}
+            u=${u#*@}
+            u=${u%/}
+            u=${u%.git}
+            host_path=$(printf '%s' "$u" | tr '[:upper:]' '[:lower:]')
+            printf 'net:%s\n' "$host_path"
+            return 0 ;;
+        ?*@?*:?*)
+            case "${raw%%:*}" in
+                */*) ;;
+                *)
+                    u=${raw#*@}
+                    u="${u%%:*}/${u#*:}"
+                    u=${u%/}
+                    u=${u%.git}
+                    host_path=$(printf '%s' "$u" | tr '[:upper:]' '[:lower:]')
+                    printf 'net:%s\n' "$host_path"
+                    return 0 ;;
+            esac ;;
+    esac
+    case "$raw" in
+        /*) dir=$raw ;;
+        *)  dir="$base/$raw" ;;
+    esac
+    if dir=$(cd "$dir" 2>/dev/null && pwd -P); then
+        dir=${dir%/.git}
+        printf 'dir:%s\n' "$dir"
+        return 0
+    fi
+    printf 'raw:%s\n' "$raw"
+}
+
+# Succeeds when git tree $1 inside mktemp scratch directory $2 has no external
+# backing: either a linked worktree whose parent repo lives inside $2 and itself
+# has no external remote, or a standalone repo whose remotes (if any) all
+# resolve to paths inside $2.
+home_scratch_tree_is_local_fixture() {
+    local tree="$1" cand="$2" common owner names r url key target
+    if [ -f "$tree/.git" ] && [ ! -L "$tree/.git" ]; then
+        common=$(git -C "$tree" rev-parse --git-common-dir 2>/dev/null) || return 1
+        [ -n "$common" ] || return 1
+        owner=$(cd "$tree" 2>/dev/null && cd "$common" 2>/dev/null && pwd -P) || return 1
+        owner=${owner%/.git}
+        case "$owner" in "$cand"|"$cand"/*) ;; *) return 1 ;; esac
+        [ "$owner" != "$tree" ] || return 1
+        home_scratch_tree_is_local_fixture "$owner" "$cand"
+        return $?
+    fi
+    [ -d "$tree/.git" ] && [ ! -L "$tree/.git" ] || return 1
+    names=$(git -C "$tree" remote 2>/dev/null) || return 1
+    [ -n "$names" ] || return 0
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        while IFS= read -r url; do
+            [ -n "$url" ] || continue
+            key=$(home_scratch_remote_key "$url" "$tree") || return 1
+            case "$key" in
+                dir:*)
+                    target=${key#dir:}
+                    case "$target" in "$cand"|"$cand"/*) ;; *) return 1 ;; esac ;;
+                *) return 1 ;;
+            esac
+        done < <(git -C "$tree" remote get-url --all "$r" 2>/dev/null; git -C "$tree" remote get-url --push --all "$r" 2>/dev/null)
+    done <<< "$names"
+    return 0
+}
+
+# Succeeds when every commit/tag SHA in "${@:3}" resolves to a commit reachable
+# from a live ref (--all) of a workspace repository matching $1 and outside $2.
+home_scratch_commits_in_workspace() {
+    local clone="$1" cand="$2" names r url key clone_keys="" i ws ws_keys missing peeled=() s
+    shift 2
+    [ "$#" -gt 0 ] || return 0
+    for s in "$@"; do
+        peeled+=("$s^{commit}")
+    done
+    names=$(git -C "$clone" remote 2>/dev/null) || return 1
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        while IFS= read -r url; do
+            [ -n "$url" ] || continue
+            if key=$(home_scratch_remote_key "$url" "$clone"); then
+                clone_keys+="$key"$'\n'
+            fi
+        done < <(git -C "$clone" remote get-url --all "$r" 2>/dev/null)
+    done <<< "$names"
+    [ -n "$clone_keys" ] || return 1
+    for ((i = 0; i < ${#HOME_SCRATCH_WS_PATHS[@]}; i++)); do
+        ws=${HOME_SCRATCH_WS_PATHS[i]}
+        case "$ws" in "$cand"|"$cand"/*) continue ;; esac
+        ws_keys=${HOME_SCRATCH_WS_KEYS[i]}
+        while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            if grep -qxF -- "$key" <<< "$ws_keys"; then
+                if missing=$(git -C "$ws" rev-list -1 "${peeled[@]}" --not --all 2>/dev/null) && [ -z "$missing" ]; then
+                    return 0
+                fi
+                break
+            fi
+        done <<< "$clone_keys"
+    done
+    return 1
+}
+
+# Working-tree-only WIP check for an internal linked worktree ($1) whose parent
+# clone lives inside the same mktemp scratch directory. Its commits live in its
+# parent clone's object store and are checked there.
+home_scratch_worktree_wip_reason() {
+    local wt="$1" generic="uncommitted/unpushed" nested_reason changes flagged git_dir op ref
+    if ! git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
+        echo "$generic"; return 0
+    fi
+    if ! nested_reason=$(cd "$wt" && /usr/bin/find . -mindepth 1 -path ./.git -prune -o -name .git -prune -print0 2>/dev/null \
+            | while IFS= read -r -d '' nested; do
+                  nested=${nested#./}
+                  nested=${nested%/.git}
+                  if ! dependency_checkout "$nested"; then
+                      echo "nested repository: $nested"; break
+                  fi
+                  if reason=$(unpushed_reason "$PWD/$nested" dependency < /dev/null); then
+                      echo "nested repository: $nested ($reason)"; break
+                  fi
+              done); then
+        nested_reason=${nested_reason:-could not search for nested repositories}
+    fi
+    if [ -n "$nested_reason" ]; then
+        echo "$nested_reason"; return 0
+    fi
+    if ! changes=$(git -C "$wt" status --porcelain --untracked-files=all 2>/dev/null) || [ -n "$changes" ]; then
+        echo "$generic"; return 0
+    fi
+    if ! flagged=$(git -C "$wt" -c core.quotePath=false ls-files -v 2>/dev/null \
+                   | awk 'f == "" && /^([a-z]|S) / { f = $0 } END { print f }'); then
+        echo "could not read index flags"; return 0
+    fi
+    case "$flagged" in
+        "S "*) echo "skip-worktree file: ${flagged#S }"; return 0 ;;
+        ?" "*) echo "assume-unchanged file: ${flagged#? }"; return 0 ;;
+    esac
+    if ! git_dir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null); then
+        echo "$generic"; return 0
+    fi
+    for op in "rebase-merge:rebase" "rebase-apply:rebase or am" "MERGE_HEAD:merge" \
+              "CHERRY_PICK_HEAD:cherry-pick" "REVERT_HEAD:revert" "sequencer:cherry-pick or revert" \
+              "BISECT_START:bisect"; do
+        if [ -e "$git_dir/${op%%:*}" ] || [ -L "$git_dir/${op%%:*}" ]; then
+            echo "${op#*:} in progress: $git_dir/${op%%:*}"; return 0
+        fi
+    done
+    if ! ref=$(git -C "$wt" for-each-ref --count=1 --format='%(refname)' refs/worktree refs/bisect 2>/dev/null); then
+        echo "$generic"; return 0
+    fi
+    if [ -n "$ref" ]; then
+        echo "per-worktree ref: $ref"; return 0
+    fi
+    return 1
+}
+
+# Fallback for a --shared clone whose alternate object directory was removed:
+# local rev-list cannot walk missing base objects, so collect every local ref
+# tip (HEAD, worktree HEADs, refs/heads, refs/tags) and require all of them to
+# resolve to commits reachable from --all in a matching workspace repository.
+home_scratch_all_tips_in_workspace() {
+    local wt="$1" cand="$2" worktrees="$3" head_sha refs tips=() sha
+    head_sha=$(git -C "$wt" rev-parse --verify HEAD 2>/dev/null) || return 1
+    [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+    tips+=("$head_sha")
+    refs=$(git -C "$wt" for-each-ref --format='%(objectname)' refs/heads refs/tags 2>/dev/null) || return 1
+    while IFS= read -r sha; do
+        [ -n "$sha" ] || continue
+        [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+        tips+=("$sha")
+    done <<< "$refs"
+    while IFS= read -r sha; do
+        [ -n "$sha" ] || continue
+        [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+        tips+=("$sha")
+    done < <(awk '/^HEAD / {print substr($0, 6)}' <<< "$worktrees")
+    home_scratch_commits_in_workspace "$wt" "$cand" "${tips[@]}"
+}
+
+# WIP and commit-backup check for an external linked worktree ($1) inside home
+# scratch directory ($2).
+home_scratch_linked_worktree_reason() {
+    local wt="$1" cand="$2" generic="uncommitted/unpushed" reason unpushed on_remote head_sha
+    if reason=$(home_scratch_worktree_wip_reason "$wt"); then
+        echo "$reason"; return 0
+    fi
+    if git -C "$wt" rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+        unpushed=$(git -C "$wt" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 1)
+        if [ "${unpushed:-1}" -gt 0 ]; then
+            head_sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || { echo "$generic"; return 0; }
+            if ! home_scratch_commits_in_workspace "$wt" "$cand" "$head_sha"; then
+                echo "$generic"; return 0
+            fi
+        fi
+    else
+        on_remote=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null | head -1) || true
+        if [ -z "$on_remote" ]; then
+            head_sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || { echo "$generic"; return 0; }
+            if ! home_scratch_commits_in_workspace "$wt" "$cand" "$head_sha"; then
+                echo "$generic: HEAD $(git -C "$wt" rev-parse --short HEAD 2>/dev/null) is on no remote"; return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
+# Full-clone WIP and commit-backup check for clone $1 inside home scratch
+# directory $2 (mktemp mode $3 = true|false). Any commit not on the clone's own
+# remote tracking refs must be reachable from live refs of a matching workspace
+# repository outside $2.
+home_scratch_clone_reason() {
+    local wt="$1" cand="$2" is_mktemp="$3" generic="uncommitted/unpushed" reason worktrees wt_path wt_real
+    local unbacked shas=() sha unpushed on_remote head_sha
+    if reason=$(home_scratch_worktree_wip_reason "$wt"); then
+        echo "$reason"; return 0
+    fi
+    if git -C "$wt" rev-parse --verify -q refs/stash >/dev/null 2>&1; then
+        echo "$generic"; return 0
+    fi
+    if ! worktrees=$(git -C "$wt" worktree list --porcelain 2>/dev/null); then
+        echo "$generic"; return 0
+    fi
+    if [ "$is_mktemp" = true ]; then
+        while IFS= read -r wt_path; do
+            [ -n "$wt_path" ] || continue
+            if ! wt_real=$(cd "$wt_path" 2>/dev/null && pwd -P); then
+                echo "$generic"; return 0
+            fi
+            case "$wt_real" in
+                "$cand"|"$cand"/*) ;;
+                *) echo "$generic"; return 0 ;;
+            esac
+        done < <(awk '/^worktree / {print substr($0, 10)}' <<< "$worktrees")
+    else
+        if [ "$(awk '/^worktree / {n++} END {print n+0}' <<< "$worktrees")" != 1 ]; then
+            echo "$generic"; return 0
+        fi
+    fi
+    if ! unbacked=$(git -C "$wt" rev-list HEAD --all --not --remotes 2>/dev/null); then
+        if [ "$is_mktemp" = true ] && home_scratch_all_tips_in_workspace "$wt" "$cand" "$worktrees"; then
+            return 1
+        fi
+        echo "$generic"; return 0
+    fi
+    if [ -n "$unbacked" ]; then
+        while IFS= read -r sha; do
+            [ -n "$sha" ] && shas+=("$sha")
+        done <<< "$unbacked"
+        if ! home_scratch_commits_in_workspace "$wt" "$cand" "${shas[@]}"; then
+            echo "$generic"; return 0
+        fi
+    fi
+    if git -C "$wt" rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+        unpushed=$(git -C "$wt" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 1)
+        if [ "${unpushed:-1}" -gt 0 ]; then
+            head_sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || { echo "$generic"; return 0; }
+            if ! home_scratch_commits_in_workspace "$wt" "$cand" "$head_sha"; then
+                echo "$generic"; return 0
+            fi
+        fi
+    else
+        on_remote=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null | head -1) || true
+        if [ -z "$on_remote" ]; then
+            head_sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || { echo "$generic"; return 0; }
+            if ! home_scratch_commits_in_workspace "$wt" "$cand" "$head_sha"; then
+                echo "$generic: HEAD $(git -C "$wt" rev-parse --short HEAD 2>/dev/null) is on no remote"; return 0
+            fi
+        fi
+    fi
     return 1
 }
 
@@ -1942,9 +2253,15 @@ home_scratch_lock_reason() {
 # worktree pass never evaluates a worktree inside a scratch directory again.
 home_scratch_decide() {
     local cand="$1" walk="$run_dir/scratch-walk" tag value tree rel trees=() loose="" \
-          walked=true path top common i wt_real registered reason
-    HS_REASON="" HS_LINKED=() HS_OWNERS=() HS_CLONES=()
-    if python3 -I -B "$SCRIPT_DIR/scripts/scratch-contents.py" "$cand" > "$walk" 2>/dev/null; then
+          walked=true path top common i wt_real registered reason is_mktemp=false \
+          walk_args=() external_trees=0 is_local_fixture
+    HS_REASON="" HS_LINKED=() HS_OWNERS=() HS_CLONES=() HS_IS_MKTEMP=false
+    if home_scratch_is_mktemp "${cand##*/}"; then
+        is_mktemp=true
+        HS_IS_MKTEMP=true
+        walk_args=(--mktemp)
+    fi
+    if python3 -I -B "$SCRIPT_DIR/scripts/scratch-contents.py" ${walk_args[@]+"${walk_args[@]}"} "$cand" > "$walk" 2>/dev/null; then
         while IFS= read -r -d '' tag && IFS= read -r -d '' value; do
             case "$tag" in
                 T)  trees+=("$value")
@@ -1969,9 +2286,23 @@ home_scratch_decide() {
         HS_REASON="could not search for git trees: ."
         return 1
     fi
+    if [ "$is_mktemp" = true ]; then
+        for rel in ${trees[@]+"${trees[@]}"}; do
+            path=$cand
+            [ "$rel" = . ] || path=$cand/$rel
+            if ! home_scratch_tree_is_local_fixture "$path" "$cand"; then
+                external_trees=$((external_trees + 1))
+            fi
+        done
+    fi
     for rel in ${trees[@]+"${trees[@]}"}; do
         path=$cand
         [ "$rel" = . ] || path=$cand/$rel
+        if [ "$is_mktemp" = true ] && [ "$external_trees" -gt 0 ] \
+           && home_scratch_tree_is_local_fixture "$path" "$cand"; then
+            # Disposable synthetic test-fixture repo alongside a real external-backed checkout.
+            continue
+        fi
         # Each git answer is checked before use: cd "" would succeed in place.
         if [ -f "$path/.git" ] && [ ! -L "$path/.git" ]; then
             if ! common=$(git -C "$path" rev-parse --git-common-dir 2>/dev/null) || [ -z "$common" ]; then
@@ -1991,15 +2322,15 @@ home_scratch_decide() {
             HS_REASON="bare repository: $rel"
             return 1
         fi
-        if reason=$(unpushed_reason "$path"); then
-            HS_REASON="$reason: $rel"
-            return 1
-        fi
-        if reason=$(unrecoverable_ignored_reason "$path"); then
-            HS_REASON="$reason: $rel"
-            return 1
-        fi
         if [ -d "$path/.git" ]; then
+            if reason=$(home_scratch_clone_reason "$path" "$cand" "$is_mktemp"); then
+                HS_REASON="$reason: $rel"
+                return 1
+            fi
+            if [ "$is_mktemp" = false ] && reason=$(unrecoverable_ignored_reason "$path"); then
+                HS_REASON="$reason: $rel"
+                return 1
+            fi
             HS_CLONES+=("$path")
             continue
         fi
@@ -2018,10 +2349,28 @@ home_scratch_decide() {
             HS_REASON="not a linked worktree its repository lists: $rel"
             return 1
         fi
-        case "$top" in "$cand"|"$cand"/*)
-            HS_REASON="worktree of a repository in the same directory: $rel"
-            return 1 ;;
+        case "$top" in
+            "$cand"|"$cand"/*)
+                if [ "$is_mktemp" = false ]; then
+                    HS_REASON="worktree of a repository in the same directory: $rel"
+                    return 1
+                fi
+                # Internal linked worktree of a clone inside the same mktemp dir:
+                # verify its working tree has no WIP; commits are checked on $top.
+                if reason=$(home_scratch_worktree_wip_reason "$path"); then
+                    HS_REASON="$reason: $rel"
+                    return 1
+                fi
+                continue ;;
         esac
+        if reason=$(home_scratch_linked_worktree_reason "$path" "$cand"); then
+            HS_REASON="$reason: $rel"
+            return 1
+        fi
+        if [ "$is_mktemp" = false ] && reason=$(unrecoverable_ignored_reason "$path"); then
+            HS_REASON="$reason: $rel"
+            return 1
+        fi
         if reason=$(home_scratch_lock_reason "$top" "$path" true); then
             HS_REASON="$reason: $rel"
             return 1
@@ -2100,20 +2449,29 @@ home_scratch_candidate() {
             return 0
         fi
     done
-    # What is left is empty directories only: rmdir, deepest first.
-    if [ -e "$cand" ] || [ -L "$cand" ]; then
-        /usr/bin/find "$cand" -xdev -depth -type d -empty -delete 2>/dev/null || true
-    fi
-    if [ -e "$cand" ] || [ -L "$cand" ]; then
-        step_failed "$cand" "not empty after removing its git trees"
-        return 0
+    if [ "$HS_IS_MKTEMP" = true ]; then
+        if [ -e "$cand" ] || [ -L "$cand" ]; then
+            if ! rm -rf -- "$cand"; then
+                step_failed "$cand" "remove mktemp scratch directory"
+                return 0
+            fi
+        fi
+    else
+        # What is left is empty directories only: rmdir, deepest first.
+        if [ -e "$cand" ] || [ -L "$cand" ]; then
+            /usr/bin/find "$cand" -xdev -depth -type d -empty -delete 2>/dev/null || true
+        fi
+        if [ -e "$cand" ] || [ -L "$cand" ]; then
+            step_failed "$cand" "not empty after removing its git trees"
+            return 0
+        fi
     fi
     record_item removed "$cand" "home scratch directory" "$((kib * 1024))"
     term_line removed "    ✓ Removed"
 }
 
 home_scratch_pass() {
-    local cache root kind root_real p var
+    local cache root kind root_real p var ws_real r url key keys seen_names="" pname
     term_line step "Home scratch directories (idle >$HOME_SCRATCH_DAYS days)"
     if [ "$EXPLICIT_PROJECTS" = true ]; then
         term_line skipped "  Skipped" "  home scratch directories (omitted from scoped runs)"
@@ -2123,9 +2481,33 @@ home_scratch_pass() {
     case "$HOME" in /?*) ;; *) return 0 ;; esac
     HOME_SCRATCH_HOME=$(cd "$HOME" 2>/dev/null && pwd -P) || return 0
     HOME_SCRATCH_PROTECTED=("$HOME_SCRATCH_HOME")
+    HOME_SCRATCH_PROJECT_NAMES=("loom")
+    seen_names=$'loom\n'
+    HOME_SCRATCH_WS_PATHS=()
+    HOME_SCRATCH_WS_KEYS=()
     for p in "$SCRIPT_DIR" ${PROJECT_DIRS[@]+"${PROJECT_DIRS[@]}"} ${PROJECT_DIR:+"$PROJECT_DIR"} \
              ${PROJECTS[@]+"${PROJECTS[@]}"}; do
         HOME_SCRATCH_PROTECTED+=("$(cd "$p" 2>/dev/null && pwd -P || echo "$p")")
+    done
+    for p in ${PROJECTS[@]+"${PROJECTS[@]}"}; do
+        [ -d "$p/.git" ] && ws_real=$(cd "$p" 2>/dev/null && pwd -P) || continue
+        pname=${ws_real##*/}
+        if [ -n "$pname" ] && ! grep -qxF -- "$pname" <<< "$seen_names"; then
+            HOME_SCRATCH_PROJECT_NAMES+=("$pname")
+            seen_names+="$pname"$'\n'
+        fi
+        keys="dir:$ws_real"$'\n'
+        while IFS= read -r r; do
+            [ -n "$r" ] || continue
+            while IFS= read -r url; do
+                [ -n "$url" ] || continue
+                if key=$(home_scratch_remote_key "$url" "$ws_real"); then
+                    keys+="$key"$'\n'
+                fi
+            done < <(git -C "$ws_real" remote get-url --all "$r" 2>/dev/null)
+        done < <(git -C "$ws_real" remote 2>/dev/null || true)
+        HOME_SCRATCH_WS_PATHS+=("$ws_real")
+        HOME_SCRATCH_WS_KEYS+=("$keys")
     done
     for var in CARGO_HOME RUSTUP_HOME ELAN_HOME HOMEBREW_CELLAR HOMEBREW_REPOSITORY HOMEBREW_PREFIX; do
         p=${!var:-}

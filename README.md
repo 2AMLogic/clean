@@ -542,8 +542,12 @@ and do not remove them. The system phase looks at the direct children of
 `$HOME` and of `${XDG_CACHE_HOME:-~/.cache}` (never deeper) whose name has one
 of these shapes, on by default:
 
-- `~/loom-<issue>-<role>` or `~/loom-<issue>-<role>.XXXXXX`
-  (`^loom-[0-9]+-[a-z]+(\.[A-Za-z0-9]{6,16})?$`)
+- `~/loom-<issue>-<slug>` or `~/loom-<issue>-<slug>.XXXXXX`
+  (`^loom-[0-9]+-[a-z]+(-[a-z0-9]+)*(\.[A-Za-z0-9]{6,16})?$`)
+- `~/<workspace-project>-<slug>.XXXXXX`, where `<workspace-project>` is the
+  name of a discovered workspace repository and `.XXXXXX` is a genuine `mktemp`
+  suffix (6–16 ASCII alphanumeric characters that are not all-lowercase,
+  all-uppercase or all-digits, so plain extensions such as `.backup` do not match)
 - `~/.cache/loom-<issue>-worktrees.XXXXXX`
   (`^loom-[0-9]+-worktrees\.[A-Za-z0-9]{6,16}$`)
 
@@ -573,19 +577,29 @@ inside it, as `<reason>: <path>`:
 1. Nothing inside changed for `thresholds.home_scratch_days` (7 by default),
    anywhere in the tree.
 2. No process has anything inside it open (`lsof`; a failing `lsof` keeps).
-3. Every git tree inside (found without following symlinks or leaving the
-   device) is the top of its own work tree and not bare, holds no uncommitted,
-   unpushed or stashed work, nested repository, skip-worktree file or
-   operation in progress, and every git-ignored path in it is a regenerable
-   directory such as `node_modules/` (the same checks as
-   [external worktrees](#safety-nets)). A full clone with linked worktrees is
-   kept. A linked worktree must belong to a repository that still exists and
-   lists it, outside this directory, and a lock on it must name an owner
-   process that is gone.
-4. Nothing else is inside: a file, symlink, mount point or bare repository
-   outside those git trees keeps the directory (`loose file: notes.log`).
-   Empty directories are fine. Log files an agent left next to its clone
-   therefore keep the directory until you remove them.
+3. Every external-backed git tree inside (found without following symlinks or
+   leaving the device) is the top of its own work tree and not bare, holds no
+   uncommitted, unpushed or stashed work, nested repository, skip-worktree file
+   or operation in progress, and has no commit missing from both its own remote
+   refs and the live refs (`--all`) of a matching workspace repository outside
+   the scratch directory. In non-`mktemp` scratch directories, every
+   git-ignored path in a clone must also be a regenerable directory such as
+   `node_modules/` (the same checks as [external worktrees](#safety-nets)), and
+   a clone with linked worktrees is kept. In `mktemp`-suffixed (`*.XXXXXX`)
+   scratch directories, internal linked worktrees whose parent clone lives in
+   the same `mktemp` directory (and passes WIP checks) and local synthetic
+   fixture repositories alongside a verified external-backed checkout are
+   allowed, as are tool-generated ignored outputs on full clones. A linked
+   worktree of an external repository must always belong to a repository that
+   still exists and lists it, outside this directory, pass the ignored-file
+   check, and carry no active lock (`release_stale_lock`).
+4. In non-`mktemp` scratch directories, nothing else is inside: a file,
+   symlink, mount point or bare repository outside those git trees keeps the
+   directory (`loose file: notes.log`; empty directories are fine). In
+   `mktemp`-suffixed (`*.XXXXXX`) scratch directories, disposable scratch files,
+   on-device symlinks and local bare fixture repositories are removed with the
+   `mktemp` directory once every external-backed git tree passes step 3; mount
+   points, symlinked `.git` entries and special files still keep the directory.
 
 `--check` runs the same decisions and prints one line per directory, `Would
 remove` with its size or `Kept` with the reason; it unlocks and removes
