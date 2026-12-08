@@ -30,7 +30,7 @@
 
 set -e
 
-VERSION="0.8.0"
+VERSION="0.8.1"
 
 # Auto-detect project directory: use CLEAN_PROJECT_DIR env var, or fall back
 # to ~/GitHub, ~/Projects, ~/repos, ~/src (first that exists).
