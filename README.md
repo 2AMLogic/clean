@@ -31,6 +31,10 @@ Cleans system caches, Docker resources, per-project build artifacts, and stale w
   provably gone, never those on an unmounted volume)
 
 **Worktree cleanup (closed-issue checks need [gh CLI](https://cli.github.com)):**
+- In worktrees that are *kept* (open issue, unpushed work) under
+  `.loom/worktrees` / `.claude/worktrees`, idle build output is removed and
+  the source left alone — see
+  [Build output in kept worktrees](#build-output-in-kept-worktrees)
 - Every linked worktree `git worktree list` reports for a workspace repo is
   evaluated once, wherever it lives: under `.loom/worktrees` / `.claude/worktrees`
   (managed), in the workspace beside the repo, on another volume, or nested in a
@@ -471,6 +475,36 @@ fails the installation before the job is written or loaded. Threshold variables 
 installation are baked into the job and override the file, and
 `clean --show-config` in a terminal does not see them; prefer the config
 file for scheduled settings.
+
+## Build output in kept worktrees
+
+A worktree is kept whole while its issue is open or it holds unpushed work,
+often for months, and the per-project passes never look under the managed
+worktree roots. After the worktree pass, `clean` goes through every checkout
+that remains under a workspace repository's `.loom/worktrees` and
+`.claude/worktrees` (including a clone an agent made there, and that clone's
+own worktrees) and removes only what a tool regenerates from a committed
+manifest:
+
+| Removed | Recognised by | Regenerate with | Threshold |
+|---|---|---|---|
+| `node_modules` | a `package.json` beside it | `npm ci` / `pnpm install` | `node_modules_days` |
+| Cargo target (any name) | Cargo's `CACHEDIR.TAG` | `cargo build` | `target_days` |
+| `.venv`, `venv`, `.dev-venv` | `pyvenv.cfg` inside | `uv sync` / `pip install` | `venv_days` |
+| `.terraform/providers` | `.terraform.lock.hcl` beside `.terraform` | `terraform init` / `tofu init` | `target_days` |
+
+Each directory must be git-ignored, hold no tracked file and no repository,
+be on one filesystem, and have nothing inside modified within its threshold.
+Its checkout must have no commit or authored file change in that time, no
+open handles, and not be run in place: an MCP server or linked CLI launched
+from inside that worktree keeps it, as does a project kept by name
+(`keep_projects`, Loom's `clean.keepBuildArtifacts`). A server launched from
+the main checkout does not protect the worktrees beside it, which it never
+loads. Anything else is kept, with the reason. Source files, the worktree itself and its branch are
+never touched; of `.terraform` only the downloaded providers go, so the
+backend an `init` was given and the selected workspace stay. Symlinked
+worktree roots are not followed, and worktrees outside the managed roots are
+left alone. `--check` lists each directory with its size.
 
 ## Scratch directories and package caches
 

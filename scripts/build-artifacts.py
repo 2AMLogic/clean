@@ -216,6 +216,69 @@ def cargo_profiles(target):
     visit(target, 0, False)
 
 
+WORKTREE_VENVS = (".venv", "venv", ".dev-venv")
+WORKTREE_ROOTS = (".loom/worktrees", ".claude/worktrees")
+WORKTREE_DEPTH = 4  # levels below a checkout searched for build output
+
+
+def real_dirs(directory):
+    try:
+        with os.scandir(directory) as entries:
+            return sorted(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
+    except FileNotFoundError:
+        return []  # agents remove worktrees while we scan
+
+
+def checkout_builds(checkout):
+    """Regenerable build output of one checkout: (kind, path) pairs."""
+    stack = [(checkout, 0)]
+    while stack:
+        directory, depth = stack.pop()
+        for path in real_dirs(directory):
+            name = path.name
+            if name == "node_modules":
+                if (directory / "package.json").is_file():
+                    yield "wt-node", path
+            elif name in WORKTREE_VENVS:
+                if (path / "pyvenv.cfg").is_file():
+                    yield "wt-venv", path
+            elif name == ".terraform":
+                # Only the downloaded providers: the rest of .terraform records
+                # the backend an init was given and the selected workspace.
+                providers = path / "providers"
+                if (providers.is_dir() and not providers.is_symlink()
+                        and (directory / ".terraform.lock.hcl").is_file()):
+                    yield "wt-providers", providers
+            elif tagged_target(path):
+                yield "wt-cargo", path  # target/, or any name CARGO_TARGET_DIR gave it
+            elif (name not in BUILD_DIRS and name not in (".loom", ".claude", ".loom-local")
+                  and depth < WORKTREE_DEPTH and not os.path.lexists(path / ".git")):
+                stack.append((path, depth + 1))
+
+
+def worktree_builds(root):
+    """Build output in every checkout under a managed worktree root, including
+    the worktrees of a clone an agent made there. Never follows a symlink."""
+    def visit(directory, depth):
+        if os.path.lexists(directory / ".git"):
+            for kind, path in checkout_builds(directory):
+                try:
+                    emit_paths(kind, path, identity(path), directory)
+                except FileNotFoundError:
+                    pass
+            for sub in WORKTREE_ROOTS:
+                nested = directory / sub
+                if nested.is_dir() and nested.resolve() == nested:
+                    for child in real_dirs(nested):
+                        visit(child, 0)
+        elif depth < 2:
+            for child in real_dirs(directory):
+                if child.name not in BUILD_DIRS:
+                    visit(child, depth + 1)
+    for child in real_dirs(root):
+        visit(child, 0)
+
+
 def build_keep_reason(path, expected, kind, days=None):
     """Revalidate a candidate after sizing, immediately before removal."""
     if path.resolve() != path or identity(path) != expected or not path.is_dir():
@@ -223,6 +286,25 @@ def build_keep_reason(path, expected, kind, days=None):
     if path.is_mount():
         return "build is a mount point"
     owner = owning_checkout(path.parent)
+    if kind.startswith("wt-"):
+        # Output inside a kept worktree goes only on positive evidence of what
+        # it is, and only where git itself calls it ignored.
+        if not owner:
+            return "no owning checkout"
+        if kind == "wt-cargo" and not tagged_target(path):
+            return "no Cargo cache tag"
+        if kind == "wt-venv" and not (path / "pyvenv.cfg").is_file():
+            return "no Python virtual environment marker"
+        if kind == "wt-node" and not (path.name == "node_modules" and (path.parent / "package.json").is_file()):
+            return "no package.json beside node_modules"
+        if kind == "wt-providers" and not (path.name == "providers" and path.parent.name == ".terraform"
+                                           and (path.parent.parent / ".terraform.lock.hcl").is_file()):
+            return "no provider lock file"
+        ignored = subprocess.run(["git", "--no-optional-locks", "-C", str(owner), "check-ignore", "-q",
+                                  "--", str(path)],
+                                 env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        if ignored.returncode != 0:
+            return "not git-ignored"
     if owner:
         if git(owner, "rev-parse", "--show-toplevel") != os.fsencode(owner) + b"\n":
             return "unable to confirm the owning checkout"
@@ -275,6 +357,8 @@ if __name__ == "__main__":
             print(build_keep_reason(Path(sys.argv[2]), sys.argv[3], sys.argv[4], *sys.argv[5:]))
         elif mode == "profiles":
             cargo_profiles(Path(sys.argv[2]))
+        elif mode == "worktree-builds":
+            worktree_builds(Path(sys.argv[2]))
         else:
             sys.exit(2)
     except (OSError, ValueError, subprocess.CalledProcessError, ImportError, TypeError) as error:

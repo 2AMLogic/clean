@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Idle build output is removed from worktrees that are kept. In every checkout under a workspace repository's `.loom/worktrees` and `.claude/worktrees`, `node_modules` beside a `package.json`, Cargo-tagged target directories (whatever their name), virtualenvs and `.terraform/providers` beside a provider lock file are removed once nothing in them, and no authored file or commit in their checkout, has changed for the usual thresholds. Each must be git-ignored and hold no tracked file or repository; a checkout with open handles, or one an MCP server or linked CLI is launched from, is skipped. Source, the worktree and its branch stay. See [Build output in kept worktrees](README.md#build-output-in-kept-worktrees). (#90)
+
 ## [0.7.0] - 2026-12-01
 
 ### Added
