@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle build output is removed from worktrees that are kept. In every checkout under a workspace repository's `.loom/worktrees` and `.claude/worktrees`, `node_modules` beside a `package.json`, Cargo-tagged target directories (whatever their name), virtualenvs and `.terraform/providers` beside a provider lock file are removed once nothing in them, and no authored file or commit in their checkout, has changed for the usual thresholds. Each must be git-ignored and hold no tracked file or repository; a checkout with open handles, or one an MCP server or linked CLI is launched from, is skipped. Source, the worktree and its branch stay. See [Build output in kept worktrees](README.md#build-output-in-kept-worktrees). (#90)
 
+### Fixed
+
+- Home scratch discovery now matches hyphenated role/task slugs (`~/loom-<issue>-<slug>[.XXXXXX]`) and `mktemp`-suffixed scratch directories for any discovered workspace repository (`~/<project>-<slug>.XXXXXX`), while still ignoring plain extensions such as `.backup`. (#91)
+- `mktemp`-suffixed home scratch directories (`*.XXXXXX`) are no longer kept forever by sibling agent log files, on-device symlinks, local bare/synthetic test-fixture repositories alongside a verified external-backed checkout, internal linked sub-worktrees, or tool-generated ignored directories inside full clones; non-`mktemp` home scratch directories keep the strict zero-loose-files and regenerable-ignored rules. (#92)
+- Home scratch checkouts treat commits and tags already reachable from live refs (`--all`) of a matching workspace repository as backed up (including `mktemp` `--shared` clones whose alternate source directory was already removed, once their working tree is verified clean against `HEAD` and every local ref tip resolves in the workspace repository), so clones seeded from a local workspace checkout or holding merged commits not yet fetched into the stale clone's `refs/remotes/*` are no longer kept as unpushed while genuinely unbacked commits continue to keep the directory. (#93)
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

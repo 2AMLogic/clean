@@ -1549,6 +1549,137 @@ class Fleet(unittest.TestCase):
             self.assertTrue(wt.is_dir())
         self.assertIn(f"worktree {wt}\n", git(self.project, "worktree", "list", "--porcelain"))
 
+    def test_home_scratch_mktemp_workspace_projects_fixtures_and_workspace_refs(self):
+        """Covers #91, #92 and #93: workspace-project mktemp names + hyphenated
+        slugs, disposable scratch logs/fixtures/internal worktrees inside mktemp
+        dirs, and workspace-ref commit backup verification."""
+        git = self.scratch_repo()
+        h = self.root
+        pname = self.project.name
+
+        # Create a local backup tag in self.project that is NOT pushed to remote.git (#93).
+        git(self.project, "checkout", "-q", "-b", "temp-backup")
+        git(self.project, "commit", "-q", "--allow-empty", "-m", "workspace backup only")
+        git(self.project, "tag", "doctor-backup/test-local")
+        git(self.project, "checkout", "-q", "main")
+        git(self.project, "branch", "-q", "-D", "temp-backup")
+
+        # 1. Workspace-project mktemp dir with inherited tag, logs, symlink, bare fixture,
+        #    dirty local git-init fixture, internal worktree, and ignored .loom/logs + dist/.
+        mk_rich = h / f"{pname}-8025-root.z8d4Xiw0"
+        mk_rich.mkdir(parents=True)
+        # Clone directly from self.project (so it inherits doctor-backup/test-local),
+        # then repoint origin to remote.git so doctor-backup/test-local is NOT on origin!
+        git(self.root, "clone", "-q", str(self.project), str(mk_rich / "repo"))
+        git(mk_rich / "repo", "remote", "set-url", "origin", str(self.root / "remote.git"))
+        (mk_rich / "repo/.git/info/exclude").write_text(".loom/\nweb/dist/\n")
+        (mk_rich / "repo/.loom/logs").mkdir(parents=True)
+        (mk_rich / "repo/.loom/logs/run.log").write_text("ok\n")
+        (mk_rich / "repo/web/dist").mkdir(parents=True)
+        (mk_rich / "repo/web/dist/bundle.js").write_text("// built\n")
+        # Internal linked worktree of mk_rich/repo
+        git(mk_rich / "repo", "worktree", "add", "-q", "-b", "internal-wt",
+            str(mk_rich / "worktrees/repo/issue-101"), "main")
+        # Loose scratch files, symlink, bare fixture, dirty local fixture, local clone
+        (mk_rich / "claim.log").write_text("claimed\n")
+        (mk_rich / "link.log").symlink_to(mk_rich / "claim.log")
+        git(self.root, "init", "-q", "--bare", str(mk_rich / "fixture-remote.git"))
+        git(self.root, "init", "-q", str(mk_rich / "guard-fixture"))
+        (mk_rich / "guard-fixture/dirty.txt").write_text("synthetic fixture\n")
+        git(self.root, "clone", "-q", str(mk_rich / "repo"), str(mk_rich / "compose"))
+        git(mk_rich / "compose", "commit", "-q", "--allow-empty", "-m", "throwaway compose")
+
+        # 2. Hyphenated loom-* names (with and without mktemp suffix) (#91).
+        mk_hyph = h / "loom-14856-independent-judge.ksgVwhHs"
+        self.scratch_clone(git, mk_hyph / "repo")
+        (mk_hyph / "fresh.json").write_text("{}\n")
+        plain_hyph = h / "loom-14857-guide-judge"
+        self.scratch_clone(git, plain_hyph / "repo")
+
+        # 3. Non-numbered workspace-project slug with mktemp suffix (#91).
+        mk_slug = h / f"{pname}-flow-doctor-ready.LTZ5I9Fx"
+        self.scratch_clone(git, mk_slug / "repo")
+        (mk_slug / "handback.md").write_text("done\n")
+
+        # 3b. --shared mktemp clone whose alternate source was removed after making a
+        #     local branch commit (so HEAD's commit+tree exist locally while ancestor/main
+        #     objects live in the removed alternate), and every ref tip is backed up in
+        #     self.project (#93).
+        alt_src = h / "deleted-alt-source"
+        self.scratch_clone(git, alt_src)
+        mk_shared_ok = h / f"{pname}-6994-local-orphan.UMOfSb0J"
+        mk_shared_ok.mkdir(parents=True)
+        git(self.root, "clone", "-q", "--shared", str(alt_src), str(mk_shared_ok / "repo"))
+        git(mk_shared_ok / "repo", "remote", "set-url", "origin", str(self.root / "remote.git"))
+        git(mk_shared_ok / "repo", "checkout", "-q", "-b", "local/6994-orphan-repair")
+        (mk_shared_ok / "repo/file").write_text("repaired\n")
+        git(mk_shared_ok / "repo", "add", "file")
+        git(mk_shared_ok / "repo", "commit", "-q", "-m", "backed in workspace")
+        git(self.project, "fetch", "-q", str(mk_shared_ok / "repo"),
+            "local/6994-orphan-repair:refs/heads/backed-6994")
+
+        # 4. Kept cases:
+        # 4a. Unpushed commit in mktemp external-backed clone that is NOT in self.project (#93).
+        mk_unbacked = h / f"{pname}-8108-doctor.aJHB3h4r"
+        self.scratch_clone(git, mk_unbacked / "repo")
+        git(mk_unbacked / "repo", "commit", "-q", "--allow-empty", "-m", "exists nowhere else")
+        (mk_unbacked / "notes.log").write_text("log\n")
+
+        # 4a2. --shared mktemp clone whose alternate was removed AND holds an unbacked local commit.
+        mk_shared_unbacked = h / f"{pname}-6995-shared-unbacked.Ab98Cd76"
+        mk_shared_unbacked.mkdir(parents=True)
+        git(self.root, "clone", "-q", "--shared", str(alt_src), str(mk_shared_unbacked / "repo"))
+        git(mk_shared_unbacked / "repo", "remote", "set-url", "origin", str(self.root / "remote.git"))
+        git(mk_shared_unbacked / "repo", "checkout", "-q", "-b", "local/6995-unbacked")
+        (mk_shared_unbacked / "repo/file").write_text("unbacked\n")
+        git(mk_shared_unbacked / "repo", "add", "file")
+        git(mk_shared_unbacked / "repo", "commit", "-q", "-m", "shared unbacked")
+        shutil.rmtree(alt_src)
+
+        # 4b. Dirty internal worktree of external-backed clone inside mktemp dir (#92).
+        mk_dirty_wt = h / "loom-14078-doctor.SFNZR2Zf"
+        self.scratch_clone(git, mk_dirty_wt / "repo")
+        git(mk_dirty_wt / "repo", "worktree", "add", "-q", "-b", "wt-dirty",
+            str(mk_dirty_wt / "worktrees/issue-1"), "main")
+        (mk_dirty_wt / "worktrees/issue-1/wip.txt").write_text("uncommitted")
+
+        # 4c. Standalone git-init repo in mktemp dir with NO external-backed checkout (#92).
+        mk_proto = h / f"{pname}-99-proto.AbCd1234"
+        git(self.root, "init", "-q", "-b", "main", str(mk_proto / "proto"))
+        git(mk_proto / "proto", "commit", "-q", "--allow-empty", "-m", "unbacked proto")
+
+        # 5. Non-matching names: plain extension (.backup), all-digits suffix (.123456), non-mktemp non-loom.
+        non_candidates = [
+            h / f"{pname}-notes.backup",
+            h / f"{pname}-notes.123456",
+            h / f"{pname}-judge-test",
+        ]
+        for d in non_candidates:
+            d.mkdir(parents=True)
+
+        removed = [mk_rich, mk_hyph, plain_hyph, mk_slug, mk_shared_ok]
+        kept = {
+            mk_unbacked: "uncommitted/unpushed: repo",
+            mk_shared_unbacked: "uncommitted/unpushed: repo",
+            mk_dirty_wt: "uncommitted/unpushed: worktrees/issue-1",
+            mk_proto: "uncommitted/unpushed: proto",
+        }
+        self.backdate(*removed, *kept, *non_candidates)
+
+        for mode, records, _ in self.scratch_runs("--system-only"):
+            check = mode == ["--check"]
+            for d in removed:
+                self.assertEqual(records.get(str(d)),
+                                 [("would_remove" if check else "removed", "home scratch directory")],
+                                 (mode, d))
+                self.assertEqual(d.exists(), check, (mode, d))
+            for d, reason in kept.items():
+                self.assertEqual(records.get(str(d)), [("kept", reason)], (mode, d))
+                self.assertTrue(d.is_dir())
+            for d in non_candidates:
+                self.assertNotIn(str(d), records, (mode, d))
+                self.assertTrue(d.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

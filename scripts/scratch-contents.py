@@ -1,15 +1,24 @@
 """List what a home scratch directory holds, for cleanup.sh.
 
-Usage: scratch-contents.py DIR
+Usage: scratch-contents.py [--mktemp] DIR
 
 Walks DIR without following symlinks and without leaving its device. A
 directory holding a .git entry (a directory or a file) is a git tree: it is
-reported and not entered; cleanup.sh judges it with its git helpers. Anything
-else that is not a plain directory is loose content: a file, a symlink, a
-mount point, a symlinked .git or a bare repository. Output, NUL-separated:
+reported and not entered; cleanup.sh judges it with its git helpers.
+
+Without --mktemp, anything else that is not a plain directory is loose content
+that keeps DIR: a file, a symlink, a mount point, a symlinked .git, a special
+file or a bare repository.
+
+With --mktemp (for directories whose basename carries a genuine mktemp suffix),
+regular files, on-device symlinks and bare repositories are disposable scratch
+contents and do not set loose; mount points, symlinked .git entries and special
+files (sockets, FIFOs, devices) still keep DIR.
+
+Output, NUL-separated:
 
     T <relative path of a git tree, "." for DIR itself>   (every tree)
-    L <reason>: <relative path>                          (the first loose item)
+    L <reason>: <relative path>                          (the first keeping item)
 
 Directories are visited in sorted order, so "first" is stable. Any error
 (an unreadable directory, an entry that vanished) exits 1 so the caller keeps
@@ -25,7 +34,7 @@ def bare_repository(path, names):
             and os.path.isdir(os.path.join(path, "refs")))
 
 
-def walk(top):
+def walk(top, *, mktemp=False):
     device = os.lstat(top).st_dev
     trees, loose = [], None
     stack = [""]
@@ -45,7 +54,8 @@ def walk(top):
             continue
         names = sorted(os.listdir(path))
         if bare_repository(path, names):
-            loose = loose or f"bare repository: {shown}"
+            if not mktemp:
+                loose = loose or f"bare repository: {shown}"
             continue
         subdirs = []
         for name in names:
@@ -57,19 +67,27 @@ def walk(top):
                 else:
                     subdirs.append(child)
             elif stat.S_ISLNK(st.st_mode):
-                loose = loose or f"symlink: {child}"
+                if not mktemp:
+                    loose = loose or f"symlink: {child}"
+            elif stat.S_ISREG(st.st_mode):
+                if not mktemp:
+                    loose = loose or f"loose file: {child}"
             else:
-                loose = loose or f"loose file: {child}"
+                loose = loose or f"special file: {child}" if mktemp else (loose or f"loose file: {child}")
         stack.extend(reversed(subdirs))
     return trees, loose
 
 
 def main(argv):
-    if len(argv) != 1:
-        print("usage: scratch-contents.py DIR", file=sys.stderr)
+    mktemp = False
+    if argv and argv[0] == "--mktemp":
+        mktemp = True
+        argv = argv[1:]
+    if len(argv) != 1 or argv[0].startswith("-"):
+        print("usage: scratch-contents.py [--mktemp] DIR", file=sys.stderr)
         return 2
     try:
-        trees, loose = walk(argv[0])
+        trees, loose = walk(argv[0], mktemp=mktemp)
     except OSError as err:
         print(f"scratch-contents.py: {err}", file=sys.stderr)
         return 1
