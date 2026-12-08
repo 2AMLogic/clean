@@ -1999,6 +1999,52 @@ home_scratch_tree_is_local_fixture() {
     return 0
 }
 
+# Prints a colon-separated list of matching workspace repositories' object
+# directories for git tree $1 inside mktemp scratch directory $2 when $1 is a
+# --shared checkout carrying objects/info/alternates. Used read-only so a
+# --shared mktemp clone whose sibling mktemp alternate was already removed can
+# still verify working-tree cleanliness and ref backup against its workspace.
+home_scratch_workspace_alt_dirs() {
+    local tree="$1" cand="$2" common names r url key clone_keys="" i ws ws_keys ws_common obj alt_dirs=""
+    common=$(git -C "$tree" rev-parse --git-common-dir 2>/dev/null) || return 1
+    [ -n "$common" ] || return 1
+    common=$(cd "$tree" 2>/dev/null && cd "$common" 2>/dev/null && pwd -P) || return 1
+    [ -s "$common/objects/info/alternates" ] || return 1
+    names=$(git -C "$tree" remote 2>/dev/null) || return 1
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        while IFS= read -r url; do
+            [ -n "$url" ] || continue
+            if key=$(home_scratch_remote_key "$url" "$tree"); then
+                clone_keys+="$key"$'\n'
+            fi
+        done < <(git -C "$tree" remote get-url --all "$r" 2>/dev/null)
+    done <<< "$names"
+    [ -n "$clone_keys" ] || return 1
+    for ((i = 0; i < ${#HOME_SCRATCH_WS_PATHS[@]}; i++)); do
+        ws=${HOME_SCRATCH_WS_PATHS[i]}
+        case "$ws" in "$cand"|"$cand"/*) continue ;; esac
+        ws_keys=${HOME_SCRATCH_WS_KEYS[i]}
+        while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            if grep -qxF -- "$key" <<< "$ws_keys"; then
+                if ws_common=$(git -C "$ws" rev-parse --git-common-dir 2>/dev/null) && [ -n "$ws_common" ] \
+                   && ws_common=$(cd "$ws" 2>/dev/null && cd "$ws_common" 2>/dev/null && pwd -P); then
+                    obj="$ws_common/objects"
+                    case "$obj" in *:*) ;; *)
+                        if [ -d "$obj" ]; then
+                            alt_dirs="${alt_dirs:+$alt_dirs:}$obj"
+                        fi ;;
+                    esac
+                fi
+                break
+            fi
+        done <<< "$clone_keys"
+    done
+    [ -n "$alt_dirs" ] || return 1
+    printf '%s\n' "$alt_dirs"
+}
+
 # Succeeds when every commit/tag SHA in "${@:3}" resolves to a commit reachable
 # from a live ref (--all) of a workspace repository matching $1 and outside $2.
 home_scratch_commits_in_workspace() {
@@ -2026,7 +2072,8 @@ home_scratch_commits_in_workspace() {
         while IFS= read -r key; do
             [ -n "$key" ] || continue
             if grep -qxF -- "$key" <<< "$ws_keys"; then
-                if missing=$(git -C "$ws" rev-list -1 "${peeled[@]}" --not --all 2>/dev/null) && [ -z "$missing" ]; then
+                if missing=$(env -u GIT_ALTERNATE_OBJECT_DIRECTORIES git -C "$ws" rev-list -1 "${peeled[@]}" --not --all 2>/dev/null) \
+                   && [ -z "$missing" ]; then
                     return 0
                 fi
                 break
@@ -2146,7 +2193,10 @@ home_scratch_linked_worktree_reason() {
 # repository outside $2.
 home_scratch_clone_reason() {
     local wt="$1" cand="$2" is_mktemp="$3" generic="uncommitted/unpushed" reason worktrees wt_path wt_real
-    local unbacked shas=() sha unpushed on_remote head_sha
+    local unbacked shas=() sha unpushed on_remote head_sha alt_dirs
+    if [ "$is_mktemp" = true ] && alt_dirs=$(home_scratch_workspace_alt_dirs "$wt" "$cand"); then
+        export GIT_ALTERNATE_OBJECT_DIRECTORIES="${GIT_ALTERNATE_OBJECT_DIRECTORIES:+$GIT_ALTERNATE_OBJECT_DIRECTORIES:}$alt_dirs"
+    fi
     if reason=$(home_scratch_worktree_wip_reason "$wt"); then
         echo "$reason"; return 0
     fi
@@ -2357,7 +2407,12 @@ home_scratch_decide() {
                 fi
                 # Internal linked worktree of a clone inside the same mktemp dir:
                 # verify its working tree has no WIP; commits are checked on $top.
-                if reason=$(home_scratch_worktree_wip_reason "$path"); then
+                if reason=$(
+                    if alt_dirs=$(home_scratch_workspace_alt_dirs "$top" "$cand"); then
+                        export GIT_ALTERNATE_OBJECT_DIRECTORIES="${GIT_ALTERNATE_OBJECT_DIRECTORIES:+$GIT_ALTERNATE_OBJECT_DIRECTORIES:}$alt_dirs"
+                    fi
+                    home_scratch_worktree_wip_reason "$path"
+                ); then
                     HS_REASON="$reason: $rel"
                     return 1
                 fi

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `mktemp`-suffixed `--shared` clones in home scratch directories whose alternate source directory was already removed (including sibling `mktemp` scratch clones removed earlier in the same pass, before a pure review clone with no local commits of its own is inspected) now resolve backed base objects via matching workspace repositories during read-only working-tree and commit-backup inspection, keeping `--check` and live removal consistent while still keeping dirty working trees and unbacked local commits. (#96)
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

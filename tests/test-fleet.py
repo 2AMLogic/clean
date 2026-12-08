@@ -1618,6 +1618,18 @@ class Fleet(unittest.TestCase):
         git(self.project, "fetch", "-q", str(mk_shared_ok / "repo"),
             "local/6994-orphan-repair:refs/heads/backed-6994")
 
+        # 3c. Pure review --shared mktemp clone (no local commits of its own, so HEAD
+        #     itself lives in the alternate) chained off a sibling mktemp candidate
+        #     that sorts alphabetically BEFORE it and is removed earlier in the same
+        #     live pass (#96).
+        mk_shared_parent = h / "loom-14862-builder.Ehcpd2x4"
+        self.scratch_clone(git, mk_shared_parent / "repo")
+        mk_shared_judge = h / "loom-14863-judge.vt1ybdnG"
+        mk_shared_judge.mkdir(parents=True)
+        git(self.root, "clone", "-q", "--shared",
+            str(mk_shared_parent / "repo"), str(mk_shared_judge / "repo"))
+        git(mk_shared_judge / "repo", "remote", "set-url", "origin", str(self.root / "remote.git"))
+
         # 4. Kept cases:
         # 4a. Unpushed commit in mktemp external-backed clone that is NOT in self.project (#93).
         mk_unbacked = h / f"{pname}-8108-doctor.aJHB3h4r"
@@ -1634,6 +1646,13 @@ class Fleet(unittest.TestCase):
         (mk_shared_unbacked / "repo/file").write_text("unbacked\n")
         git(mk_shared_unbacked / "repo", "add", "file")
         git(mk_shared_unbacked / "repo", "commit", "-q", "-m", "shared unbacked")
+
+        # 4a3. Pure --shared mktemp clone whose alternate was removed AND has uncommitted tracked edit (#96).
+        mk_shared_dirty = h / "loom-14864-dirty-judge.Xy12Za34"
+        mk_shared_dirty.mkdir(parents=True)
+        git(self.root, "clone", "-q", "--shared", str(alt_src), str(mk_shared_dirty / "repo"))
+        git(mk_shared_dirty / "repo", "remote", "set-url", "origin", str(self.root / "remote.git"))
+        (mk_shared_dirty / "repo/file").write_text("dirty tracked edit\n")
         shutil.rmtree(alt_src)
 
         # 4b. Dirty internal worktree of external-backed clone inside mktemp dir (#92).
@@ -1657,10 +1676,12 @@ class Fleet(unittest.TestCase):
         for d in non_candidates:
             d.mkdir(parents=True)
 
-        removed = [mk_rich, mk_hyph, plain_hyph, mk_slug, mk_shared_ok]
+        removed = [mk_rich, mk_hyph, plain_hyph, mk_slug, mk_shared_ok,
+                   mk_shared_parent, mk_shared_judge]
         kept = {
             mk_unbacked: "uncommitted/unpushed: repo",
             mk_shared_unbacked: "uncommitted/unpushed: repo",
+            mk_shared_dirty: "uncommitted/unpushed: repo",
             mk_dirty_wt: "uncommitted/unpushed: worktrees/issue-1",
             mk_proto: "uncommitted/unpushed: proto",
         }
